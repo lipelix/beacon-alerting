@@ -31,3 +31,25 @@ variable "beacon_status_token" {
   type      = string
   sensitive = true
 }
+
+# Google OAuth client for the Access login (redirect URI https://<team>.cloudflareaccess.com/cdn-cgi/access/callback).
+variable "google_client_id" {
+  type      = string
+  sensitive = true
+}
+
+variable "google_client_secret" {
+  type      = string
+  sensitive = true
+}
+
+# Google accounts allowed to open the status page.
+variable "status_allowed_emails" {
+  type      = list(string)
+  sensitive = true
+
+  validation {
+    condition     = length(var.status_allowed_emails) > 0
+    error_message = "List at least one e-mail address."
+  }
+}

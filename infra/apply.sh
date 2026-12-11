@@ -20,7 +20,7 @@ case "${1:-}" in
   *) echo "usage: $0 [--plan | --yes]" >&2; exit 2 ;;
 esac
 
-for tool in tofu curl python3; do
+for tool in tofu curl python3 npx; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 
@@ -36,14 +36,14 @@ fi
 . ./local.env
 
 for name in TF_VAR_cloudflare_api_token AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TF_VAR_state_bucket TF_VAR_state_passphrase \
-  TF_VAR_beacon_status_token; do
+  TF_VAR_beacon_status_token TF_VAR_google_client_id TF_VAR_google_client_secret TF_VAR_status_allowed_emails; do
   if [ -z "${!name:-}" ]; then
     echo "Missing required value in infra/local.env: $name" >&2
     exit 1
   fi
 done
 export TF_VAR_cloudflare_api_token AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TF_VAR_state_bucket TF_VAR_state_passphrase \
-  TF_VAR_beacon_status_token
+  TF_VAR_beacon_status_token TF_VAR_google_client_id TF_VAR_google_client_secret TF_VAR_status_allowed_emails
 
 # cf <path>: GET from the Cloudflare API, prints the JSON result or fails with the API errors
 cf() {
@@ -87,3 +87,16 @@ case "$MODE" in
     ;;
 esac
 tofu apply -input=false "$PLAN"
+
+# Upload the status page only now, and only when Access protects its domain: never publish it open.
+if ! tofu state show cloudflare_zero_trust_access_application.status >/dev/null 2>&1; then
+  echo "Access application missing in the state: the status page is not deployed." >&2
+  exit 1
+fi
+echo "Deploying the status page..."
+(
+  cd ../status-page
+  CLOUDFLARE_API_TOKEN="$TF_VAR_cloudflare_api_token" CLOUDFLARE_ACCOUNT_ID="$TF_VAR_cloudflare_account_id" \
+    npx -y wrangler@4 pages deploy public --project-name beacon-status --branch main --commit-dirty=true
+)
+echo "Status page: $(tofu output -raw status_page_url)"

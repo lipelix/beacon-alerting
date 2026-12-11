@@ -45,6 +45,7 @@ const unsigned long WIFI_RESCAN_MS = 60000;
 const unsigned long REBOOT_AFTER_MS = 10UL * 60UL * 1000UL;
 const unsigned long STATUS_LOG_MS = 60000;
 const unsigned long STATUS_REPORT_MS = 60000;  // report to the server for the status page
+const unsigned long STATUS_FIRST_REPORT_DELAY_MS = 7000;
 
 // Fault signal on the beacon itself (only while no alert keeps it on)
 // No Wi-Fi: 2 short flashes. Wi-Fi OK but no data from server: 1 short flash.
@@ -477,7 +478,8 @@ void connectWebsocket() {
     client.send("Hello Server");
     wsConnected = true;
     wsConnectedAt = millis();  // start the silence timer now
-    reportStatus();
+    // First report once the first ON/OFF (sent every 5 s) has updated the link state, not with the stale one
+    lastStatusReportAt = millis() - STATUS_REPORT_MS + STATUS_FIRST_REPORT_DELAY_MS;
     wsRetryDelayMs = WS_RETRY_MIN_MS;
   } else {
     logPrint("Websocket connection failed, next try in ");
