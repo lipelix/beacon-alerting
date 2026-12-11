@@ -133,6 +133,10 @@ The firmware reports its status over the WebSocket once a minute (`STATUS <token
 
 `status-page/` is a Cloudflare Pages site: a static page and `functions/api/status.js`, which reads the last report and the active alerts. It shows whether the beacon is online (a report newer than 8 minutes), alerts, Wi-Fi signal and disconnects, reconnects, uptime and firmware. `infra/` creates the Pages project behind Cloudflare Access with Google login for the addresses in `TF_VAR_status_allowed_emails`; `./infra/apply.sh` uploads the page only after Access exists and prints its URL.
 
+### Event log
+
+The firmware also keeps an event log: start (with reset reason, and the restart cause kept in RTC memory), Wi-Fi down/up, server down/up, beacon on/off and firmware uploads. Events wait in a RAM queue (40) and go out in batches as `EVENTS <token> <json>`; the worker stores them in D1 (`beacon-events`, schema `infra/events-schema.sql`, 30 days kept) and answers `ACK <seq>`, so events from a Wi-Fi outage arrive once the link is back. The status page shows them under "Události" via `/api/events`.
+
 ## Fault signals on the beacon
 
 When the beacon cannot receive alerts for more than 30 s and no alert keeps it on, it flashes briefly every 30 s:
