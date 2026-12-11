@@ -14,3 +14,9 @@ variable "cloudflare_account_id" {
 variable "beacon_alerts_kv_namespace_id" {
   type = string
 }
+
+# Encrypts state and plans (OpenTofu pbkdf2 + aes_gcm). Kept in the Keychain by infra/apply.sh; at least 16 chars.
+variable "state_passphrase" {
+  type      = string
+  sensitive = true
+}

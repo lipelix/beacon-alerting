@@ -115,15 +115,22 @@ The script builds the sketch with `arduino-cli` and sends it with `espota.py` fr
 
 ## Worker deploy
 
-The WebSocket worker `beacon-alerts` is deployed with OpenTofu from `infra/`:
+The WebSocket worker `beacon-alerts` is deployed with OpenTofu (>= 1.10) from `infra/`. Save the credentials in the macOS Keychain once (each command prompts, hidden):
 
 ```bash
-security add-generic-password -U -s beacon-alerting-infra -a cloudflare_api_token -w  # once: Cloudflare token, Workers Scripts Edit
+security add-generic-password -U -s beacon-alerting-infra -a cloudflare_api_token -w  # Workers Scripts Edit
+security add-generic-password -U -s tofu-state-r2 -a access_key_id -w                  # R2 API token, Object Read & Write
+security add-generic-password -U -s tofu-state-r2 -a secret_access_key -w              # on bucket lipelix-tofu-state
+```
+
+```bash
 ./infra/apply.sh --plan   # show the plan
 ./infra/apply.sh          # plan, confirm, apply
 ```
 
-The script looks up the account and KV namespace ids with the token, so no id is stored in the repository. State is local (`infra/terraform.tfstate`, gitignored); the import block rebuilds it from Cloudflare. The Opsgenie consumer `beacon-alerts-opsgenie-consumer` is not managed there yet.
+- The script looks up the account and KV namespace ids with the token, so no id is stored in the repository.
+- State lives in Cloudflare R2 (`lipelix-tofu-state/beacon-alerting/terraform.tfstate`), locked with `use_lockfile` and encrypted by OpenTofu (pbkdf2 + aes_gcm). The passphrase is generated into the Keychain (`beacon-alerting-infra` / `state_passphrase`) on first run; another machine needs the same value. Without it the import block in `infra/workers.tf` rebuilds the state from Cloudflare.
+- The Opsgenie consumer `beacon-alerts-opsgenie-consumer` is not managed there yet.
 
 ## Fault signals on the beacon
 
