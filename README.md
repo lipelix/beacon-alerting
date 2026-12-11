@@ -102,7 +102,16 @@ Then firmware will turn-on pins which will init beacon.
 
 ## Firmware setup
 
-Copy `wi-fi/wifi/secrets.example.h` to `wi-fi/wifi/secrets.h` (gitignored) and fill in the Wi-Fi SSID and password before building.
+Copy `wi-fi/wifi/secrets.example.h` to `wi-fi/wifi/secrets.h` (gitignored) and fill in the Wi-Fi SSID, the Wi-Fi password and an OTA password before building.
+
+The first flash with OTA support needs the USB cable. After that, from a computer on the same network as the beacon:
+
+```bash
+./wi-fi/ota-upload.sh                  # beacon-alerting.local
+./wi-fi/ota-upload.sh 192.168.1.50     # or the IP from the serial status line
+```
+
+The script builds the sketch with `arduino-cli` and sends it with `espota.py` from the ESP8266 core. The beacon needs Wi-Fi for this: a build that cannot join the network can only be replaced over USB.
 
 ## Fault signals on the beacon
 
@@ -110,8 +119,8 @@ When the beacon cannot receive alerts for more than 30 s and no alert keeps it o
 
 | Pattern | Meaning |
 |---|---|
-| 2 short flashes | No Wi-Fi |
-| 1 short flash | Wi-Fi works, but no ON/OFF from the server for 20 s (server down or dead connection) |
+| 2 flashes of 1 s | No Wi-Fi |
+| 1 short flash (0.5 s) | Wi-Fi works, but no ON/OFF from the server for 20 s (server down or dead connection) |
 
 The server sends ON/OFF every 5 s, so a connection that stays silent for 20 s is closed and opened again, even if the socket still looks open. After 10 min without a working link the board restarts.
 
