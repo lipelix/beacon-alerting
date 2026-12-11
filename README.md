@@ -111,7 +111,7 @@ The first flash with OTA support needs the USB cable. After that, from a compute
 ./wi-fi/ota-upload.sh 192.168.1.50     # or the IP from the serial status line
 ```
 
-The script builds the sketch with `arduino-cli` and sends it with `espota.py` from the ESP8266 core. The beacon needs Wi-Fi for this: a build that cannot join the network can only be replaced over USB.
+The script builds the sketch with `arduino-cli`, puts the short git commit into the firmware (`-dirty` with uncommitted changes in the sketch) and sends it with `espota.py` from the ESP8266 core. Given a serial port (`./wi-fi/ota-upload.sh /dev/cu.usbserial-XXXX`) it uploads the same build over USB. The beacon needs Wi-Fi for this: a build that cannot join the network can only be replaced over USB.
 
 ## Worker deploy
 

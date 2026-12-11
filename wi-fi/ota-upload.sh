@@ -2,6 +2,7 @@
 # Build the beacon firmware and upload it over Wi-Fi (ArduinoOTA).
 # The laptop has to be on the same network as the beacon.
 # Usage: ./ota-upload.sh [host-or-ip]   (default beacon-alerting.local)
+#        ./ota-upload.sh /dev/cu.usbserial-XXXX   (over the USB cable instead, same build)
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -38,4 +39,7 @@ echo "Building firmware $COMMIT"
 
 arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD" \
   --build-property "compiler.cpp.extra_flags=-DFIRMWARE_COMMIT=\"$COMMIT\"" "$SKETCH"
-python3 "$ESPOTA" -i "$HOST" -p 8266 -a "$PASSWORD" -f "$BUILD/wifi.ino.bin" -r
+case "$HOST" in
+  /dev/*) arduino-cli upload --fqbn "$FQBN" -p "$HOST" --input-dir "$BUILD" "$SKETCH" ;;
+  *) python3 "$ESPOTA" -i "$HOST" -p 8266 -a "$PASSWORD" -f "$BUILD/wifi.ino.bin" -r ;;
+esac
