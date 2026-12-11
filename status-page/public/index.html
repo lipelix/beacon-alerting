@@ -122,6 +122,9 @@
     .tile-label { font-size: .8125rem; color: var(--muted); margin: 0 0 6px; }
     .tile-value { font-size: clamp(1.25rem, 4.5vw, 1.5rem); font-weight: 650; margin: 0; line-height: 1.25; overflow-wrap: anywhere; }
     .tile-value.small { font-size: 1.0625rem; }
+    .tile-value a { color: inherit; text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: 3px; }
+    .tile-value a:hover { text-decoration-color: currentColor; }
+    .tile-value a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
     .tile-note { font-size: .8125rem; color: var(--muted); margin: 6px 0 0; }
     .updated .tile-value { animation: fresh .6s ease; }
     @keyframes fresh { from { opacity: .35; } to { opacity: 1; } }
@@ -351,8 +354,8 @@
       setText("t-ws-note", b && b.websocketConnects > 1 ? "od posledního startu (1 = stabilní)" : "od posledního startu");
       setText("t-uptime", b && data.online ? duration(b.uptimeS + data.reportAgeS) : "–");
       setText("t-reset", b ? `start: ${resetReasons[b.resetReason] || b.resetReason}` : " ");
-      setText("t-fw", b ? b.firmwareBuild : "–");
-      setText("t-heap", b ? `volná paměť ${Math.round(b.freeHeap / 1024)} kB` : " ");
+      renderFirmware(b);
+      setText("t-heap", b ? [b.firmwareCommit ? `sestaveno ${b.firmwareBuild}` : "", `volná paměť ${Math.round(b.freeHeap / 1024)} kB`].filter(Boolean).join(" · ") : " ");
 
       const staleNote = $("stale-note");
       staleNote.hidden = !(b && !data.online);
@@ -425,7 +428,7 @@
           return ["alert", "off", "Maják zhasnut", "žádný aktivní alert"];
         case "boot":
           return ["restart", "info", "Start majáku",
-            [resetReasons[d.reason] || d.reason || "", restartCauses[d.cause] || ""].filter(Boolean).join(" · ")];
+            [restartCauses[d.cause] || resetReasons[d.reason] || d.reason || "", d.fw ? `verze ${d.fw}` : ""].filter(Boolean).join(" · ")];
         case "ota_start":
           return ["restart", "info", "Nahrávání firmwaru", ""];
         case "ota_error":
@@ -522,6 +525,30 @@
       });
     }
     $("events-more").addEventListener("click", () => { eventsShown += EVENT_PAGE; renderEvents(); });
+
+    const REPO_URL = "https://github.com/lipelix/beacon-alerting";
+
+    // Commit as a link when it is a clean build of a pushed commit; older firmware only knows its build time
+    function renderFirmware(b) {
+      const target = $("t-fw");
+      target.replaceChildren();
+      target.removeAttribute("title");
+      if (!b) { target.textContent = "–"; return; }
+      const commit = b.firmwareCommit;
+      if (!commit) { target.textContent = b.firmwareBuild; return; }
+      if (/^[0-9a-f]{7,40}$/.test(commit)) {
+        const link = document.createElement("a");
+        link.href = `${REPO_URL}/commit/${commit}`;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = commit;
+        link.title = "Commit na GitHubu";
+        target.append(link);
+      } else {
+        target.textContent = commit;
+        target.title = commit.endsWith("-dirty") ? "Sestaveno s neuloženými změnami" : "Sestaveno bez skriptu ota-upload.sh";
+      }
+    }
 
     function renderError() {
       const hero = $("hero");

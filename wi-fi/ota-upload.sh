@@ -29,5 +29,13 @@ fi
 BUILD="$(mktemp -d)"
 trap 'rm -rf "$BUILD"' EXIT
 
-arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD" "$SKETCH"
+# The commit ends up in the firmware (status page, start events); uncommitted changes in the sketch mark it dirty
+COMMIT="$(git -C "$DIR" rev-parse --short=7 HEAD)"
+if [ -n "$(git -C "$DIR" status --porcelain -- "$SKETCH")" ]; then
+  COMMIT="$COMMIT-dirty"
+fi
+echo "Building firmware $COMMIT"
+
+arduino-cli compile --fqbn "$FQBN" --output-dir "$BUILD" \
+  --build-property "compiler.cpp.extra_flags=-DFIRMWARE_COMMIT=\"$COMMIT\"" "$SKETCH"
 python3 "$ESPOTA" -i "$HOST" -p 8266 -a "$PASSWORD" -f "$BUILD/wifi.ino.bin" -r
