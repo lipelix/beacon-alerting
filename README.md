@@ -118,7 +118,7 @@ The script builds the sketch with `arduino-cli` and sends it with `espota.py` fr
 The WebSocket worker `beacon-alerts` is deployed with OpenTofu (>= 1.10) from `infra/`:
 
 ```bash
-cp infra/local.env.example infra/local.env   # fill in: Cloudflare token, R2 keys, state bucket, state passphrase
+cp infra/local.env.example infra/local.env   # fill in: tokens, R2 keys, state bucket and passphrase, Google OAuth, viewers
 ./infra/apply.sh --plan                      # show the plan
 ./infra/apply.sh                             # plan, confirm, apply
 ```
@@ -126,6 +126,12 @@ cp infra/local.env.example infra/local.env   # fill in: Cloudflare token, R2 key
 - The script looks up the account and KV namespace ids with the token, so no id is stored in the repository.
 - State lives in Cloudflare R2 through the S3 API, locked with `use_lockfile` and encrypted by OpenTofu (pbkdf2 + aes_gcm). Without the passphrase the import block in `infra/workers.tf` rebuilds the state from Cloudflare.
 - The Opsgenie consumer `beacon-alerts-opsgenie-consumer` is not managed there yet.
+
+## Status page
+
+The firmware reports its status over the WebSocket once a minute (`STATUS <token> <json>`, the token is `STATUS_TOKEN` in `secrets.h` and the worker's `BEACON_STATUS_TOKEN`). The worker keeps the last report in KV, written at most every 5 minutes or when the beacon state, the firmware or the uptime (reboot) changes, to stay within the KV write limit.
+
+`status-page/` is a Cloudflare Pages site: a static page and `functions/api/status.js`, which reads the last report and the active alerts. It shows whether the beacon is online (a report newer than 8 minutes), alerts, Wi-Fi signal and disconnects, reconnects, uptime and firmware. `infra/` creates the Pages project behind Cloudflare Access with Google login for the addresses in `TF_VAR_status_allowed_emails`; `./infra/apply.sh` uploads the page only after Access exists and prints its URL.
 
 ## Fault signals on the beacon
 
