@@ -2,54 +2,91 @@
 #include <ESP8266WiFi.h>
 #include <time.h>
 
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "Copy secrets.example.h to secrets.h and fill in WIFI_SSID and WIFI_PASSWORD"
+#endif
+
 using namespace websockets;
 
 #define SERIAL_DEBUG_BAUD 9600
-#define WIFI_SSID "<SSID>"
-#define WIFI_PASSWORD "<PASSWORD>"
-// Optional: Specify BSSID (MAC address) of specific AP to connect to
-// Leave empty "" to auto-select strongest signal
-// Format: "AA:BB:CC:DD:EE:FF"
+// Optional: pin one access point by BSSID (MAC address), format "AA:BB:CC:DD:EE:FF".
+// Leave empty "" to pick the strongest AP with WIFI_SSID on every (re)scan.
 #define WIFI_BSSID ""
+#define WIFI_HOSTNAME "beacon-alerting"
 #define WEBSOCKETS_SERVER_HOST "beacon-alerts.lipelix.workers.dev"
 #define WEBSOCKETS_SERVER_PORT 80
 #define BEACON_PIN 5 /* GPIO5 (D1) for BEACON_PIN */
 
-// NTP configuration
+// NTP: POSIX TZ string for Central Europe, switches CET/CEST on its own
 #define NTP_SERVER "pool.ntp.org"
-#define TIMEZONE_OFFSET 3600  // UTC+1 (Central European Time) in seconds. Adjust as needed: UTC+2 = 7200, UTC-5 = -18000, etc.
-#define DST_OFFSET 0          // Daylight saving time offset in seconds (3600 for DST, 0 for no DST)
+#define TZ_INFO "CET-1CEST,M3.5.0,M10.5.0/3"
+
+// Link supervision
+// The server sends ON/OFF every 5 s. Longer silence means the connection is dead
+// even when the TCP socket still looks open (half-open after a Wi-Fi drop).
+const unsigned long MESSAGE_TIMEOUT_MS = 20000;
+const unsigned long WS_RETRY_MIN_MS = 2000;
+const unsigned long WS_RETRY_MAX_MS = 30000;
+// Wi-Fi reconnects on its own; after this long without it, rescan and pick the strongest AP again
+const unsigned long WIFI_RESCAN_MS = 60000;
+// Last resort: restart the board after this long without a working link
+const unsigned long REBOOT_AFTER_MS = 10UL * 60UL * 1000UL;
+const unsigned long STATUS_LOG_MS = 60000;
+
+// Fault signal on the beacon itself (only while no alert keeps it on)
+// No Wi-Fi: 2 short flashes. Wi-Fi OK but no data from server: 1 short flash.
+const unsigned long FAULT_GRACE_MS = 30000;          // ignore short drops
+const unsigned long FAULT_SIGNAL_PERIOD_MS = 30000;  // repeat the pattern
+const unsigned long BLIP_ON_MS = 500;
+const unsigned long BLIP_OFF_MS = 700;
+const unsigned long BLIP_SLOT_MS = BLIP_ON_MS + BLIP_OFF_MS;
+// Wi-Fi scan and websocket connect block; keep them out of this window around a pattern
+const unsigned long BLOCKING_GUARD_MS = 4000;
+
+enum LinkState { LINK_OK, LINK_NO_WIFI, LINK_NO_SERVER };
 
 WebsocketsClient client;
-bool ntpSynced = false;
+WiFiEventHandler wifiDisconnectedHandler;
+WiFiEventHandler wifiGotIpHandler;
+
+bool beaconCommandedOn = false;  // last state the server asked for
+bool lampOn = false;             // what the pin outputs right now
+bool wsConnected = false;
+unsigned long wsConnectedAt = 0;
+unsigned long lastCommandAt = 0;  // last ON/OFF from the server
+bool hasCommand = false;
+unsigned long nextWsAttemptAt = 0;
+unsigned long wsRetryDelayMs = WS_RETRY_MIN_MS;
+unsigned long wifiDownSince = 0;
+unsigned long lastWifiRescanAt = 0;
+LinkState linkState = LINK_NO_WIFI;
+unsigned long faultSince = 0;
+unsigned long lastStatusLogAt = 0;
+bool timeConfigured = false;
+
+bool ntpSynced() {
+  return time(nullptr) > 1000000000;
+}
 
 String getTimestamp() {
-  char timestamp[24];
+  char timestamp[80];
 
-  if (ntpSynced) {
-    // Use real time from NTP
+  if (ntpSynced()) {
     time_t now = time(nullptr);
     struct tm* timeinfo = localtime(&now);
-
-    sprintf(timestamp, "[%04d-%02d-%02d %02d:%02d:%02d]",
-            timeinfo->tm_year + 1900,
-            timeinfo->tm_mon + 1,
-            timeinfo->tm_mday,
-            timeinfo->tm_hour,
-            timeinfo->tm_min,
-            timeinfo->tm_sec);
+    snprintf(timestamp, sizeof(timestamp), "[%04d-%02d-%02d %02d:%02d:%02d]",
+            timeinfo->tm_year + 1900, timeinfo->tm_mon + 1, timeinfo->tm_mday,
+            timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
   } else {
     // Fallback to uptime-based timestamp
     unsigned long ms = millis();
     unsigned long seconds = ms / 1000;
     unsigned long minutes = seconds / 60;
     unsigned long hours = minutes / 60;
-
-    sprintf(timestamp, "[%02lu:%02lu:%02lu.%03lu]",
-            hours % 24,
-            minutes % 60,
-            seconds % 60,
-            ms % 1000);
+    snprintf(timestamp, sizeof(timestamp), "[%02lu:%02lu:%02lu.%03lu]",
+            hours % 24, minutes % 60, seconds % 60, ms % 1000);
   }
 
   return String(timestamp);
@@ -67,404 +104,407 @@ void logPrintln(String message) {
   Serial.println(message);
 }
 
-void syncNTP() {
-  logPrint("Syncing time with NTP server: ");
-  Serial.println(NTP_SERVER);
-
-  configTime(TIMEZONE_OFFSET, DST_OFFSET, NTP_SERVER);
-
-  // Wait for time to be set (max 10 seconds)
-  int retries = 0;
-  time_t now = time(nullptr);
-  while (now < 1000000000 && retries < 20) {
-    delay(500);
-    now = time(nullptr);
-    retries++;
-    Serial.print(".");
+const char* linkStateName(LinkState state) {
+  switch (state) {
+    case LINK_OK: return "OK";
+    case LINK_NO_WIFI: return "NO WIFI";
+    case LINK_NO_SERVER: return "NO SERVER DATA";
   }
-  Serial.println();
+  return "?";
+}
 
-  if (now > 1000000000) {
-    ntpSynced = true;
-    logPrint("NTP sync successful. Current time: ");
-    Serial.println(getTimestamp());
-  } else {
-    logPrintln("NTP sync failed. Using uptime-based timestamps.");
+const char* disconnectReasonName(WiFiDisconnectReason reason) {
+  switch (reason) {
+    case WIFI_DISCONNECT_REASON_AUTH_EXPIRE: return "AUTH_EXPIRE";
+    case WIFI_DISCONNECT_REASON_AUTH_LEAVE: return "AUTH_LEAVE";
+    case WIFI_DISCONNECT_REASON_ASSOC_EXPIRE: return "ASSOC_EXPIRE";
+    case WIFI_DISCONNECT_REASON_ASSOC_LEAVE: return "ASSOC_LEAVE";
+    case WIFI_DISCONNECT_REASON_4WAY_HANDSHAKE_TIMEOUT: return "4WAY_HANDSHAKE_TIMEOUT";
+    case WIFI_DISCONNECT_REASON_BEACON_TIMEOUT: return "BEACON_TIMEOUT (AP out of reach)";
+    case WIFI_DISCONNECT_REASON_NO_AP_FOUND: return "NO_AP_FOUND";
+    case WIFI_DISCONNECT_REASON_AUTH_FAIL: return "AUTH_FAIL (check password)";
+    case WIFI_DISCONNECT_REASON_ASSOC_FAIL: return "ASSOC_FAIL";
+    case WIFI_DISCONNECT_REASON_HANDSHAKE_TIMEOUT: return "HANDSHAKE_TIMEOUT";
+    default: return "OTHER";
   }
 }
 
-void turnBeaconOn() {
-  digitalWrite(LED_BUILTIN, LOW);
-  digitalWrite(BEACON_PIN, HIGH);
-  logPrintln("Turn beacon ON");
+const char* signalQuality(int rssi) {
+  if (rssi >= -50) return "Excellent";
+  if (rssi >= -60) return "Good";
+  if (rssi >= -70) return "Fair";
+  if (rssi >= -80) return "Weak";
+  return "Very Weak";
 }
 
-void turnBeaconOff() {
-  digitalWrite(LED_BUILTIN, HIGH);
-  digitalWrite(BEACON_PIN, LOW);
-  logPrintln("Turn beacon OFF");
+// ---------- Beacon output ----------
+
+void setLamp(bool on) {
+  if (on == lampOn) {
+    return;
+  }
+  lampOn = on;
+  digitalWrite(BEACON_PIN, on ? HIGH : LOW);
+  digitalWrite(LED_BUILTIN, on ? LOW : HIGH);  // built-in LED is active LOW
+#ifdef LAMP_DEBUG
+  logPrintln(on ? "lamp on" : "lamp off");
+#endif
 }
 
-int findStrongestAP(const char* ssid) {
-  int n = WiFi.scanNetworks();
+// Before anything that blocks (scan, connect) drop a fault blip, so it cannot stretch
+void settleLamp() {
+  setLamp(beaconCommandedOn);
+}
+
+bool faultSignalActive() {
+  return !beaconCommandedOn && linkState != LINK_OK;
+}
+
+unsigned long faultBlips() {
+  return linkState == LINK_NO_WIFI ? 2 : 1;
+}
+
+void updateLamp(unsigned long now) {
+  bool on = beaconCommandedOn;
+
+  if (faultSignalActive() && now - faultSince >= FAULT_GRACE_MS) {
+    unsigned long phase = (now - faultSince - FAULT_GRACE_MS) % FAULT_SIGNAL_PERIOD_MS;
+    if (phase < faultBlips() * BLIP_SLOT_MS) {
+      on = (phase % BLIP_SLOT_MS) < BLIP_ON_MS;
+    }
+  }
+
+  setLamp(on);
+}
+
+// True while a fault pattern runs or starts within BLOCKING_GUARD_MS
+bool faultSignalBusy(unsigned long now) {
+  if (!faultSignalActive()) {
+    return false;
+  }
+  unsigned long elapsed = now - faultSince;
+  if (elapsed < FAULT_GRACE_MS) {
+    return elapsed + BLOCKING_GUARD_MS >= FAULT_GRACE_MS;
+  }
+  unsigned long phase = (elapsed - FAULT_GRACE_MS) % FAULT_SIGNAL_PERIOD_MS;
+  return phase < faultBlips() * BLIP_SLOT_MS || phase + BLOCKING_GUARD_MS >= FAULT_SIGNAL_PERIOD_MS;
+}
+
+void setBeaconCommand(bool on) {
+  if (on != beaconCommandedOn) {
+    logPrintln(on ? "Turn beacon ON" : "Turn beacon OFF");
+  }
+  beaconCommandedOn = on;
+}
+
+// ---------- Wi-Fi ----------
+
+int findStrongestAP(int networkCount) {
   int bestIndex = -1;
   int bestRSSI = -999;
 
-  for (int i = 0; i < n; i++) {
-    if (WiFi.SSID(i) == ssid) {
-      if (WiFi.RSSI(i) > bestRSSI) {
-        bestRSSI = WiFi.RSSI(i);
-        bestIndex = i;
-      }
+  for (int i = 0; i < networkCount; i++) {
+    if (WiFi.SSID(i) == WIFI_SSID && WiFi.RSSI(i) > bestRSSI) {
+      bestRSSI = WiFi.RSSI(i);
+      bestIndex = i;
     }
   }
   return bestIndex;
 }
 
-void scanAndPrintNetworks() {
-  Serial.println();
+int scanAndPrintNetworks() {
   logPrintln("Scanning for WiFi networks...");
   int n = WiFi.scanNetworks();
 
-  if (n == 0) {
+  if (n <= 0) {
     logPrintln("No networks found");
-  } else {
-    logPrint("Found ");
-    Serial.print(n);
-    Serial.println(" networks:");
-
-    int targetCount = 0;
-    int strongestIndex = -1;
-    int strongestRSSI = -999;
-
-    for (int i = 0; i < n; i++) {
-      logPrint("  ");
-      Serial.print(i + 1);
-      Serial.print(": ");
-      Serial.print(WiFi.SSID(i));
-      Serial.print(" (");
-      Serial.print(WiFi.RSSI(i));
-      Serial.print(" dBm) ");
-
-      // Print detailed encryption type
-      uint8_t encType = WiFi.encryptionType(i);
-      switch(encType) {
-        case ENC_TYPE_NONE:
-          Serial.print("Open");
-          break;
-        case ENC_TYPE_WEP:
-          Serial.print("WEP");
-          break;
-        case ENC_TYPE_TKIP:
-          Serial.print("WPA-TKIP");
-          break;
-        case ENC_TYPE_CCMP:
-          Serial.print("WPA2-CCMP");
-          break;
-        case ENC_TYPE_AUTO:
-          Serial.print("WPA/WPA2-Auto");
-          break;
-        default:
-          Serial.print("Unknown(");
-          Serial.print(encType);
-          Serial.print(")");
-      }
-
-      Serial.print(" [");
-      Serial.print(WiFi.BSSIDstr(i));
-      Serial.print("]");
-
-      // Highlight if this is our target network
-      if (WiFi.SSID(i) == WIFI_SSID) {
-        targetCount++;
-        if (WiFi.RSSI(i) > strongestRSSI) {
-          strongestRSSI = WiFi.RSSI(i);
-          strongestIndex = i;
-        }
-        Serial.print(" <- TARGET");
-      }
-      Serial.println();
-    }
-
-    if (targetCount > 1) {
-      Serial.println();
-      logPrint("*** WARNING: Found ");
-      Serial.print(targetCount);
-      Serial.print(" APs with SSID '");
-      Serial.print(WIFI_SSID);
-      Serial.println("' ***");
-      logPrint("*** Strongest signal: ");
-      Serial.print(WiFi.BSSIDstr(strongestIndex));
-      Serial.print(" (");
-      Serial.print(strongestRSSI);
-      Serial.println(" dBm) ***");
-      logPrintln("*** Will auto-connect to strongest, or set WIFI_BSSID to target specific AP ***");
-    }
+    return n;
   }
-  Serial.println();
+
+  int targetCount = 0;
+  logPrint("Found ");
+  Serial.print(n);
+  Serial.println(" networks:");
+  for (int i = 0; i < n; i++) {
+    logPrint("  ");
+    Serial.print(i + 1);
+    Serial.print(": ");
+    Serial.print(WiFi.SSID(i));
+    Serial.print(" (");
+    Serial.print(WiFi.RSSI(i));
+    Serial.print(" dBm, ch ");
+    Serial.print(WiFi.channel(i));
+    Serial.print(") [");
+    Serial.print(WiFi.BSSIDstr(i));
+    Serial.print("]");
+    if (WiFi.SSID(i) == WIFI_SSID) {
+      targetCount++;
+      Serial.print(" <- TARGET");
+    }
+    Serial.println();
+  }
+
+  logPrint("APs with target SSID: ");
+  Serial.println(targetCount);
+  return n;
 }
 
-void initWiFi() {
-  Serial.println("====================");
-  logPrintln("WiFi Diagnostics");
-  Serial.println("====================");
-  logPrint("Target SSID: ");
-  Serial.println(WIFI_SSID);
-  logPrint("Password length: ");
-  Serial.println(strlen(WIFI_PASSWORD));
-
-  if (strlen(WIFI_BSSID) > 0) {
-    logPrint("Target BSSID: ");
-    Serial.println(WIFI_BSSID);
-  }
-
-  logPrint("WiFi mode: ");
-  Serial.println(WiFi.getMode());
-
-  // Scan for networks first
-  scanAndPrintNetworks();
-
-  logPrintln("Attempting to connect...");
-  WiFi.mode(WIFI_STA);  // Explicitly set to station mode
-  WiFi.disconnect();    // Clear any previous connection
+void connectWiFi() {
+  settleLamp();
+  WiFi.disconnect();
   delay(100);
 
-  // If BSSID is specified, use it. Otherwise find strongest AP
+  int n = scanAndPrintNetworks();
+
   if (strlen(WIFI_BSSID) > 0) {
-    // Connect to specific BSSID
     uint8_t bssid[6];
     sscanf(WIFI_BSSID, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
            &bssid[0], &bssid[1], &bssid[2], &bssid[3], &bssid[4], &bssid[5]);
-    logPrint("Connecting to specific BSSID: ");
+    logPrint("Connecting to pinned BSSID: ");
     Serial.println(WIFI_BSSID);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD, 0, bssid, true);
-  } else {
-    // Auto-select strongest AP
-    int strongestAP = findStrongestAP(WIFI_SSID);
-    if (strongestAP >= 0) {
-      logPrint("Auto-connecting to strongest AP: ");
-      Serial.print(WiFi.BSSIDstr(strongestAP));
-      Serial.print(" (");
-      Serial.print(WiFi.RSSI(strongestAP));
-      Serial.println(" dBm)");
-
-      uint8_t* bssid = WiFi.BSSID(strongestAP);
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD, 0, bssid, true);
-    } else {
-      logPrintln("Target network not found in scan, trying anyway...");
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    }
+    return;
   }
 
-  int attempt = 0;
-  int delayMs = 1000;
-  const int maxDelay = 8000;
-  const int maxAttempts = 20;  // Limit attempts before rescanning
-
-  while (WiFi.status() != WL_CONNECTED){
-    attempt++;
-
-    // After 20 attempts, rescan and show diagnostics
-    if (attempt == maxAttempts) {
-      Serial.println();
-      Serial.println("====================");
-      logPrintln("Connection failed after multiple attempts. Rescanning...");
-      scanAndPrintNetworks();
-      logPrintln("Retrying connection with fresh scan...");
-      WiFi.disconnect();
-      delay(100);
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-      attempt = 0;  // Reset counter
-    }
-
-    // Toggle LED during wait
-    for (int i = 0; i < delayMs / 500; i++) {
-      digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
-      delay(500);
-    }
-
-    // Print detailed status
-    Serial.println();
-    logPrint("WiFi attempt ");
-    Serial.print(attempt);
-    Serial.print(" (wait ");
-    Serial.print(delayMs / 1000.0, 1);
-    Serial.print("s) - Signal: ");
-    int rssi = WiFi.RSSI();
-    Serial.print(rssi);
-    Serial.print(" dBm");
-
-    // Add signal quality indicator
-    if (rssi >= -50) {
-      Serial.print(" (Excellent)");
-    } else if (rssi >= -60) {
-      Serial.print(" (Good)");
-    } else if (rssi >= -70) {
-      Serial.print(" (Fair)");
-    } else if (rssi >= -80) {
-      Serial.print(" (Weak)");
-    } else if (rssi < -80 && rssi != 0) {
-      Serial.print(" (Very Weak)");
-    }
-
-    Serial.print(" - Status: ");
-    Serial.print(WiFi.status());
+  int strongest = n > 0 ? findStrongestAP(n) : -1;
+  if (strongest >= 0) {
+    logPrint("Connecting to strongest AP: ");
+    Serial.print(WiFi.BSSIDstr(strongest));
     Serial.print(" (");
-    switch(WiFi.status()) {
-      case WL_IDLE_STATUS:
-        Serial.print("IDLE");
-        break;
-      case WL_NO_SSID_AVAIL:
-        Serial.print("NO SSID AVAILABLE - Network not found!");
-        break;
-      case WL_SCAN_COMPLETED:
-        Serial.print("SCAN COMPLETED");
-        break;
-      case WL_CONNECT_FAILED:
-        Serial.print("CONNECT FAILED - Check password!");
-        break;
-      case WL_CONNECTION_LOST:
-        Serial.print("CONNECTION LOST");
-        break;
-      case WL_DISCONNECTED:
-        Serial.print("DISCONNECTED - Check SSID and password");
-        break;
-      default:
-        Serial.print("UNKNOWN");
-    }
-    Serial.print(")");
-
-    // Exponential backoff: double delay each time, up to maxDelay
-    delayMs = min(delayMs * 2, maxDelay);
+    Serial.print(WiFi.RSSI(strongest));
+    Serial.print(" dBm, ch ");
+    Serial.print(WiFi.channel(strongest));
+    Serial.println(")");
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD, WiFi.channel(strongest), WiFi.BSSID(strongest), true);
+  } else {
+    logPrintln("Target SSID not in scan, trying anyway...");
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
-  wifiConnectSuccessMessage();
 }
 
-void wifiConnectSuccessMessage() {
-  Serial.println("");
-  Serial.println("====================");
-  logPrintln("Wi-fi connected ");
-  logPrint("SSID: ");
+void setupWiFi() {
+  WiFi.persistent(false);              // do not wear flash with credentials
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);  // modem sleep makes the ESP8266 miss packets and drop off APs
+  WiFi.setAutoReconnect(true);
+  WiFi.hostname(WIFI_HOSTNAME);
+
+  wifiDisconnectedHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected& event) {
+    logPrint("WiFi disconnected, reason ");
+    Serial.print(event.reason);
+    Serial.print(" ");
+    Serial.println(disconnectReasonName(event.reason));
+  });
+
+  wifiGotIpHandler = WiFi.onStationModeGotIP([](const WiFiEventStationModeGotIP& event) {
+    logPrint("WiFi connected, IP ");
+    Serial.print(event.ip);
+    Serial.print(", BSSID ");
+    Serial.print(WiFi.BSSIDstr());
+    Serial.print(", RSSI ");
+    Serial.print(WiFi.RSSI());
+    Serial.println(" dBm");
+  });
+
+  logPrint("Target SSID: ");
   Serial.println(WIFI_SSID);
-  logPrint("IP: ");
-  Serial.println(WiFi.localIP());
-  Serial.println("====================");
+  connectWiFi();
+  lastWifiRescanAt = millis();
+}
 
-  // Quick blink 2 times to indicate success
-  for (int i = 0; i < 2; i++) {
-    digitalWrite(LED_BUILTIN, LOW);  // LED on
-    delay(100);
-    digitalWrite(LED_BUILTIN, HIGH);  // LED off
-    delay(100);
+void superviseWiFi(unsigned long now) {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiDownSince = 0;
+    if (!timeConfigured) {
+      configTime(TZ_INFO, NTP_SERVER);  // syncs in the background
+      timeConfigured = true;
+    }
+    return;
   }
 
-  // Sync time with NTP server
-  syncNTP();
+  if (wifiDownSince == 0) {
+    wifiDownSince = now;
+  }
+
+  // The SDK keeps retrying the same AP; after a while rescan so we can move to another one
+  if (now - wifiDownSince >= WIFI_RESCAN_MS && now - lastWifiRescanAt >= WIFI_RESCAN_MS && !faultSignalBusy(now)) {
+    logPrintln("WiFi still down, rescanning for a better AP");
+    connectWiFi();
+    lastWifiRescanAt = millis();
+  }
 }
+
+// ---------- WebSocket ----------
 
 void onMessageCallback(WebsocketsMessage message) {
-    logPrint("Incoming Message data: ");
-    Serial.println(message.data());
-    const String msg = message.data();
-    if (msg == "OFF") {
-      turnBeaconOff();
+  const String msg = message.data();
+
+  if (msg == "ON" || msg == "OFF") {
+    lastCommandAt = millis();
+    hasCommand = true;
+    setBeaconCommand(msg == "ON");
+  } else {
+    logPrint("Unexpected message: ");
+    Serial.println(msg);
+  }
+}
+
+void onEventsCallback(WebsocketsEvent event, String) {
+  if (event == WebsocketsEvent::ConnectionClosed) {
+    logPrintln("Websocket closed");
+  }
+}
+
+void connectWebsocket() {
+  settleLamp();
+  logPrint("Connecting to websocket server ");
+  Serial.println(WEBSOCKETS_SERVER_HOST);
+
+  if (client.connect(WEBSOCKETS_SERVER_HOST, WEBSOCKETS_SERVER_PORT, "/")) {
+    logPrintln("Websocket connected");
+    client.send("Hello Server");
+    wsConnected = true;
+    wsConnectedAt = millis();  // start the silence timer now
+    wsRetryDelayMs = WS_RETRY_MIN_MS;
+  } else {
+    logPrint("Websocket connection failed, next try in ");
+    Serial.print(wsRetryDelayMs / 1000);
+    Serial.println(" s");
+    nextWsAttemptAt = millis() + wsRetryDelayMs;
+    wsRetryDelayMs = min(wsRetryDelayMs * 2, WS_RETRY_MAX_MS);
+  }
+}
+
+void dropWebsocket(const char* why) {
+  logPrint("Dropping websocket: ");
+  Serial.println(why);
+  client.close();
+  wsConnected = false;
+  nextWsAttemptAt = millis();  // reconnect right away
+}
+
+void superviseWebsocket(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wsConnected) {
+      dropWebsocket("WiFi down");
     }
-    if (msg == "ON") {
-      turnBeaconOn();
-    }
+    return;
   }
 
-void setup()
-{
+  if (wsConnected) {
+    client.poll();
+    if (!client.available()) {
+      wsConnected = false;
+      nextWsAttemptAt = millis();
+      logPrintln("Websocket connection lost");
+    } else if (millis() - max(wsConnectedAt, lastCommandAt) > MESSAGE_TIMEOUT_MS) {
+      dropWebsocket("no ON/OFF from server for 20 s (dead connection)");
+    }
+    return;
+  }
+
+  if ((long)(now - nextWsAttemptAt) >= 0 && !faultSignalBusy(now)) {
+    connectWebsocket();
+  }
+}
+
+// ---------- Link state and diagnostics ----------
+
+void updateLinkState(unsigned long now) {
+  LinkState next;
+  if (WiFi.status() != WL_CONNECTED) {
+    next = LINK_NO_WIFI;
+  } else if (!wsConnected || !hasCommand || now - lastCommandAt > MESSAGE_TIMEOUT_MS) {
+    // Connected is not enough: only a fresh ON/OFF proves alerts can reach us
+    next = LINK_NO_SERVER;
+  } else {
+    next = LINK_OK;
+  }
+
+  if (next == linkState) {
+    return;
+  }
+
+  // Start the fault timer when leaving OK; NO WIFI <-> NO SERVER keeps it running
+  if (linkState == LINK_OK) {
+    faultSince = now;
+  }
+  logPrint("Link state: ");
+  Serial.print(linkStateName(linkState));
+  Serial.print(" -> ");
+  Serial.println(linkStateName(next));
+  linkState = next;
+}
+
+void logStatus(unsigned long now) {
+  if (now - lastStatusLogAt < STATUS_LOG_MS) {
+    return;
+  }
+  lastStatusLogAt = now;
+
+  logPrint("Status: link ");
+  Serial.print(linkStateName(linkState));
+  Serial.print(", beacon ");
+  Serial.print(beaconCommandedOn ? "ON" : "OFF");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print(", RSSI ");
+    Serial.print(WiFi.RSSI());
+    Serial.print(" dBm (");
+    Serial.print(signalQuality(WiFi.RSSI()));
+    Serial.print("), BSSID ");
+    Serial.print(WiFi.BSSIDstr());
+  }
+  if (hasCommand) {
+    Serial.print(", last ON/OFF ");
+    Serial.print((now - lastCommandAt) / 1000);
+    Serial.print(" s ago");
+  }
+  Serial.print(", uptime ");
+  Serial.print(now / 60000);
+  Serial.print(" min, heap ");
+  Serial.println(ESP.getFreeHeap());
+}
+
+void rebootIfStuck(unsigned long now) {
+  if (linkState != LINK_OK && now - faultSince >= REBOOT_AFTER_MS) {
+    logPrintln("No working link for 10 min, restarting");
+    delay(100);
+    ESP.restart();
+  }
+}
+
+void setup() {
   Serial.begin(SERIAL_DEBUG_BAUD);
   delay(100);
-
+  Serial.println();
   logPrintln("========== BOOT ==========");
-  logPrintln("Beacon Alert System Starting...");
+  logPrint("Beacon Alert System starting, reset reason: ");
+  Serial.println(ESP.getResetReason());
 
-  // initialize output pins
   pinMode(LED_BUILTIN, OUTPUT);
   pinMode(BEACON_PIN, OUTPUT);
+  digitalWrite(BEACON_PIN, LOW);
+  digitalWrite(LED_BUILTIN, HIGH);
 
-  initWiFi();
-
-  // try to connect to Websockets server
-  bool connected = client.connect(WEBSOCKETS_SERVER_HOST, WEBSOCKETS_SERVER_PORT, "/");
-  if (connected)
-  {
-    Serial.println("====================");
-    logPrint("Connected to: ");
-    Serial.println(WEBSOCKETS_SERVER_HOST);
-    client.send("Hello Server");
-  }
-  else
-  {
-    Serial.println("====================");
-    logPrint("Connection to webserver failed: ");
-    Serial.println(WEBSOCKETS_SERVER_HOST);
-  }
-
-  // run callback when messages are received
   client.onMessage(onMessageCallback);
+  client.onEvent(onEventsCallback);
 
+  setupWiFi();
+  faultSince = millis();  // count boot as a fault until the link is up
   logPrintln("Setup complete");
 }
 
-void loop()
-{
-  if (WiFi.status() != WL_CONNECTED) {
-    logPrint("WiFi disconnected from: ");
-    Serial.println(WIFI_SSID);
+void loop() {
+  unsigned long now = millis();
 
-    for (int i = 0; i <= 3; i++) {
-      logPrint("Retry Wi-fi connection ");
-      Serial.print(i);
-      Serial.print(" - Wifi connection unavailable for: ");
-      Serial.println(WIFI_SSID);
-      digitalWrite(LED_BUILTIN, LOW);
-      delay(5000);
-      digitalWrite(LED_BUILTIN, HIGH);  // turn led off
+  superviseWiFi(now);
+  superviseWebsocket(now);
 
-      if (WiFi.status() == WL_CONNECTED) {
-        logPrintln("WiFi reconnected successfully");
-        break;
-      }
+  now = millis();
+  updateLinkState(now);
+  updateLamp(now);
+  logStatus(now);
+  rebootIfStuck(now);
 
-      if (i == 3) {
-        logPrintln("Will restart - Wifi connection unavailable");
-        ESP.reset();
-      }
-    }
-  }
-
-  // let the websockets client check for incoming messages
-  if (client.available()) {
-    client.poll();
-    digitalWrite(LED_BUILTIN, HIGH); // turn led off
-  }
-  else {
-    for (int i = 0; i <= 3; i++) {
-      logPrint("Retry Websocket connection ");
-      Serial.print(i);
-      Serial.print(" - Websocket connection unavailable for: ");
-      Serial.println(WEBSOCKETS_SERVER_HOST);
-      digitalWrite(LED_BUILTIN, LOW);
-      delay(5000);
-      digitalWrite(LED_BUILTIN, HIGH); // turn led off
-
-      client.connect(WEBSOCKETS_SERVER_HOST, WEBSOCKETS_SERVER_PORT, "/");
-
-      if (client.available()) {
-        logPrintln("Websocket reconnected successfully");
-        break;
-      }
-
-      if (i == 3) {
-        logPrintln("Will restart - Websocket connection unavailable");
-        ESP.reset();
-      }
-    }
-  }
-
-  delay(500);
+  delay(10);
 }
