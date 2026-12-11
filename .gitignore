@@ -1,3 +1,7 @@
 .DS_Store
 .vscode
 wi-fi/wifi/secrets.h
+infra/.terraform/
+infra/*.tfstate*
+infra/*.tfvars
+infra/local.env
