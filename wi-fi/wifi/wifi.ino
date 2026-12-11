@@ -1,11 +1,16 @@
 #include <ArduinoWebsockets.h> // https://github.com/gilmaimon/ArduinoWebsockets
 #include <ESP8266WiFi.h>
+#include <ArduinoOTA.h>
 #include <time.h>
 
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
-#error "Copy secrets.example.h to secrets.h and fill in WIFI_SSID and WIFI_PASSWORD"
+#error "Copy secrets.example.h to secrets.h and fill in WIFI_SSID, WIFI_PASSWORD and OTA_PASSWORD"
+#endif
+
+#ifndef OTA_PASSWORD
+#error "Missing OTA_PASSWORD in secrets.h (see secrets.example.h)"
 #endif
 
 using namespace websockets;
@@ -39,9 +44,10 @@ const unsigned long STATUS_LOG_MS = 60000;
 // No Wi-Fi: 2 short flashes. Wi-Fi OK but no data from server: 1 short flash.
 const unsigned long FAULT_GRACE_MS = 30000;          // ignore short drops
 const unsigned long FAULT_SIGNAL_PERIOD_MS = 30000;  // repeat the pattern
-const unsigned long BLIP_ON_MS = 500;
+// A flash shorter than about a second is easy to miss on a rotating beacon
+const unsigned long BLIP_ON_NO_WIFI_MS = 1000;
+const unsigned long BLIP_ON_NO_SERVER_MS = 500;
 const unsigned long BLIP_OFF_MS = 700;
-const unsigned long BLIP_SLOT_MS = BLIP_ON_MS + BLIP_OFF_MS;
 // Wi-Fi scan and websocket connect block; keep them out of this window around a pattern
 const unsigned long BLOCKING_GUARD_MS = 4000;
 
@@ -65,6 +71,7 @@ LinkState linkState = LINK_NO_WIFI;
 unsigned long faultSince = 0;
 unsigned long lastStatusLogAt = 0;
 bool timeConfigured = false;
+bool otaStarted = false;
 
 bool ntpSynced() {
   return time(nullptr) > 1000000000;
@@ -164,13 +171,21 @@ unsigned long faultBlips() {
   return linkState == LINK_NO_WIFI ? 2 : 1;
 }
 
+unsigned long blipOnMs() {
+  return linkState == LINK_NO_WIFI ? BLIP_ON_NO_WIFI_MS : BLIP_ON_NO_SERVER_MS;
+}
+
+unsigned long blipSlotMs() {
+  return blipOnMs() + BLIP_OFF_MS;
+}
+
 void updateLamp(unsigned long now) {
   bool on = beaconCommandedOn;
 
   if (faultSignalActive() && now - faultSince >= FAULT_GRACE_MS) {
     unsigned long phase = (now - faultSince - FAULT_GRACE_MS) % FAULT_SIGNAL_PERIOD_MS;
-    if (phase < faultBlips() * BLIP_SLOT_MS) {
-      on = (phase % BLIP_SLOT_MS) < BLIP_ON_MS;
+    if (phase < faultBlips() * blipSlotMs()) {
+      on = (phase % blipSlotMs()) < blipOnMs();
     }
   }
 
@@ -187,7 +202,7 @@ bool faultSignalBusy(unsigned long now) {
     return elapsed + BLOCKING_GUARD_MS >= FAULT_GRACE_MS;
   }
   unsigned long phase = (elapsed - FAULT_GRACE_MS) % FAULT_SIGNAL_PERIOD_MS;
-  return phase < faultBlips() * BLIP_SLOT_MS || phase + BLOCKING_GUARD_MS >= FAULT_SIGNAL_PERIOD_MS;
+  return phase < faultBlips() * blipSlotMs() || phase + BLOCKING_GUARD_MS >= FAULT_SIGNAL_PERIOD_MS;
 }
 
 void setBeaconCommand(bool on) {
@@ -312,9 +327,50 @@ void setupWiFi() {
   lastWifiRescanAt = millis();
 }
 
+// ---------- OTA ----------
+
+// Firmware upload over the LAN (espota, UDP 8266), password protected; see wi-fi/ota-upload.sh
+void setupOTA() {
+  ArduinoOTA.setHostname(WIFI_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+
+  ArduinoOTA.onStart([]() {
+    settleLamp();  // no fault flash stuck on while the upload blocks the loop
+    logPrintln("OTA update started");
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    static unsigned int lastQuarter = 0;
+    unsigned int quarter = progress * 4 / total;
+    if (quarter != lastQuarter) {
+      lastQuarter = quarter;
+      logPrint("OTA progress ");
+      Serial.print(quarter * 25);
+      Serial.println(" %");
+    }
+  });
+  ArduinoOTA.onEnd([]() {
+    logPrintln("OTA update done, restarting");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    logPrint("OTA error ");
+    Serial.println(error);  // 0 auth, 1 begin, 2 connect, 3 receive, 4 end
+  });
+
+  ArduinoOTA.begin();
+  otaStarted = true;
+  logPrint("OTA ready at ");
+  Serial.print(WiFi.localIP());
+  Serial.print(" / ");
+  Serial.print(WIFI_HOSTNAME);
+  Serial.println(".local");
+}
+
 void superviseWiFi(unsigned long now) {
   if (WiFi.status() == WL_CONNECTED) {
     wifiDownSince = 0;
+    if (!otaStarted) {
+      setupOTA();
+    }
     if (!timeConfigured) {
       configTime(TZ_INFO, NTP_SERVER);  // syncs in the background
       timeConfigured = true;
@@ -453,6 +509,8 @@ void logStatus(unsigned long now) {
     Serial.print(signalQuality(WiFi.RSSI()));
     Serial.print("), BSSID ");
     Serial.print(WiFi.BSSIDstr());
+    Serial.print(", IP ");
+    Serial.print(WiFi.localIP());
   }
   if (hasCommand) {
     Serial.print(", last ON/OFF ");
@@ -498,6 +556,9 @@ void loop() {
   unsigned long now = millis();
 
   superviseWiFi(now);
+  if (otaStarted) {
+    ArduinoOTA.handle();
+  }
   superviseWebsocket(now);
 
   now = millis();
