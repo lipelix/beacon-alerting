@@ -84,9 +84,104 @@ bool timeConfigured = false;
 bool networkServicesStarted = false;
 unsigned long wifiDisconnectCount = 0;
 unsigned long wsConnectCount = 0;
+bool wifiUp = false;
+unsigned long wifiDownAt = 0;    // boot counts as down
+unsigned long serverDownAt = 0;
 
 bool ntpSynced() {
   return time(nullptr) > 1000000000;
+}
+
+// ---------- Event log ----------
+// Events wait in RAM until the server acknowledges them ("ACK <seq>"), so the ones from a Wi-Fi outage are sent
+// once the link is back. Details are short key=value pairs; the status page renders them.
+
+const uint8_t EVENT_QUEUE_SIZE = 40;
+const uint8_t EVENTS_PER_MESSAGE = 8;
+const unsigned long EVENT_RESEND_MS = 15000;
+
+struct BeaconEvent {
+  uint32_t seq;
+  unsigned long atMs;  // millis() when it happened
+  time_t epoch;        // wall clock when NTP was synced, else 0
+  char type[16];
+  char detail[64];
+};
+
+BeaconEvent eventQueue[EVENT_QUEUE_SIZE];
+uint8_t eventHead = 0;  // oldest event
+uint8_t eventCount = 0;
+uint32_t nextEventSeq = 1;
+uint32_t bootId = 0;
+uint32_t eventsInFlightUpTo = 0;  // highest seq sent and not acknowledged yet, 0 = none
+unsigned long lastEventSendAt = 0;
+uint32_t droppedEvents = 0;
+
+void logEvent(const char* type, const String& detail) {
+  if (eventCount == EVENT_QUEUE_SIZE) {
+    eventHead = (eventHead + 1) % EVENT_QUEUE_SIZE;  // full: drop the oldest
+    eventCount--;
+    droppedEvents++;
+  }
+  BeaconEvent& event = eventQueue[(eventHead + eventCount) % EVENT_QUEUE_SIZE];
+  event.seq = nextEventSeq++;
+  event.atMs = millis();
+  event.epoch = ntpSynced() ? time(nullptr) : 0;
+  strncpy(event.type, type, sizeof(event.type) - 1);
+  event.type[sizeof(event.type) - 1] = '\0';
+  strncpy(event.detail, detail.c_str(), sizeof(event.detail) - 1);
+  event.detail[sizeof(event.detail) - 1] = '\0';
+  eventCount++;
+}
+
+void acknowledgeEvents(uint32_t seq) {
+  while (eventCount > 0 && eventQueue[eventHead].seq <= seq) {
+    eventHead = (eventHead + 1) % EVENT_QUEUE_SIZE;
+    eventCount--;
+  }
+  if (seq >= eventsInFlightUpTo) {
+    eventsInFlightUpTo = 0;
+  }
+}
+
+String jsonEscape(const char* text) {
+  String out;
+  for (const char* c = text; *c; c++) {
+    if (*c == '"' || *c == '\\') {
+      out += '\\';
+    }
+    if ((unsigned char)*c >= 0x20) {
+      out += *c;
+    }
+  }
+  return out;
+}
+
+// Restart cause kept in RTC memory, which survives ESP.restart() but not a power loss
+const uint32_t RTC_CAUSE_MAGIC = 0xBEAC0001;
+struct RtcCause {
+  uint32_t magic;
+  char cause[12];
+};
+
+void rememberRestartCause(const char* cause) {
+  RtcCause data;
+  data.magic = RTC_CAUSE_MAGIC;
+  strncpy(data.cause, cause, sizeof(data.cause) - 1);
+  data.cause[sizeof(data.cause) - 1] = '\0';
+  ESP.rtcUserMemoryWrite(0, (uint32_t*)&data, sizeof(data));
+}
+
+String takeRestartCause() {
+  RtcCause data;
+  String cause;
+  if (ESP.rtcUserMemoryRead(0, (uint32_t*)&data, sizeof(data)) && data.magic == RTC_CAUSE_MAGIC) {
+    data.cause[sizeof(data.cause) - 1] = '\0';
+    cause = data.cause;
+  }
+  data.magic = 0;
+  ESP.rtcUserMemoryWrite(0, (uint32_t*)&data, sizeof(data));
+  return cause;
 }
 
 String getTimestamp() {
@@ -220,6 +315,7 @@ bool faultSignalBusy(unsigned long now) {
 void setBeaconCommand(bool on) {
   if (on != beaconCommandedOn) {
     logPrintln(on ? "Turn beacon ON" : "Turn beacon OFF");
+    logEvent(on ? "beacon_on" : "beacon_off", "");
   }
   beaconCommandedOn = on;
 }
@@ -318,6 +414,11 @@ void setupWiFi() {
 
   wifiDisconnectedHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected& event) {
     wifiDisconnectCount++;
+    if (wifiUp) {  // only the transition, not every failed reconnect attempt
+      wifiUp = false;
+      wifiDownAt = millis();
+      logEvent("wifi_down", "code=" + String(event.reason) + ";reason=" + disconnectReasonName(event.reason));
+    }
     logPrint("WiFi disconnected, reason ");
     Serial.print(event.reason);
     Serial.print(" ");
@@ -325,6 +426,12 @@ void setupWiFi() {
   });
 
   wifiGotIpHandler = WiFi.onStationModeGotIP([](const WiFiEventStationModeGotIP& event) {
+    if (!wifiUp) {
+      wifiUp = true;
+      String bssid = WiFi.BSSIDstr();
+      logEvent("wifi_up", "down=" + String((millis() - wifiDownAt) / 1000) + ";ap=" + bssid.substring(bssid.length() - 5) +
+                              ";rssi=" + String(WiFi.RSSI()));
+    }
     logPrint("WiFi connected, IP ");
     Serial.print(event.ip);
     Serial.print(", BSSID ");
@@ -350,6 +457,8 @@ void setupOTA() {
   ArduinoOTA.onStart([]() {
     settleLamp();  // no fault flash stuck on while the upload blocks the loop
     logPrintln("OTA update started");
+    logEvent("ota_start", "");
+    sendEvents(millis(), true);  // the upload blocks the loop, then the board restarts
   });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
     static unsigned int lastQuarter = 0;
@@ -363,10 +472,12 @@ void setupOTA() {
   });
   ArduinoOTA.onEnd([]() {
     logPrintln("OTA update done, restarting");
+    rememberRestartCause("ota");
   });
   ArduinoOTA.onError([](ota_error_t error) {
     logPrint("OTA error ");
     Serial.println(error);  // 0 auth, 1 begin, 2 connect, 3 receive, 4 end
+    logEvent("ota_error", "code=" + String(error));
   });
 
   ArduinoOTA.begin();
@@ -455,6 +566,8 @@ void onMessageCallback(WebsocketsMessage message) {
     lastCommandAt = millis();
     hasCommand = true;
     setBeaconCommand(msg == "ON");
+  } else if (msg.startsWith("ACK ")) {
+    acknowledgeEvents((uint32_t)strtoul(msg.c_str() + 4, nullptr, 10));
   } else {
     logPrint("Unexpected message: ");
     Serial.println(msg);
@@ -475,6 +588,8 @@ void connectWebsocket() {
   if (client.connect(WEBSOCKETS_SERVER_HOST, WEBSOCKETS_SERVER_PORT, "/")) {
     logPrintln("Websocket connected");
     wsConnectCount++;
+    logEvent("server_up", "down=" + String((millis() - serverDownAt) / 1000));
+    eventsInFlightUpTo = 0;  // resend whatever the last connection did not acknowledge
     client.send("Hello Server");
     wsConnected = true;
     wsConnectedAt = millis();  // start the silence timer now
@@ -490,9 +605,11 @@ void connectWebsocket() {
   }
 }
 
-void dropWebsocket(const char* why) {
+void dropWebsocket(const char* why, const char* code) {
   logPrint("Dropping websocket: ");
   Serial.println(why);
+  serverDownAt = millis();
+  logEvent("server_down", String("why=") + code);
   client.close();
   wsConnected = false;
   nextWsAttemptAt = millis();  // reconnect right away
@@ -501,7 +618,7 @@ void dropWebsocket(const char* why) {
 void superviseWebsocket(unsigned long now) {
   if (WiFi.status() != WL_CONNECTED) {
     if (wsConnected) {
-      dropWebsocket("WiFi down");
+      dropWebsocket("WiFi down", "wifi");
     }
     return;
   }
@@ -512,8 +629,10 @@ void superviseWebsocket(unsigned long now) {
       wsConnected = false;
       nextWsAttemptAt = millis();
       logPrintln("Websocket connection lost");
+      serverDownAt = millis();
+      logEvent("server_down", "why=lost");
     } else if (millis() - max(wsConnectedAt, lastCommandAt) > MESSAGE_TIMEOUT_MS) {
-      dropWebsocket("no ON/OFF from server for 20 s (dead connection)");
+      dropWebsocket("no ON/OFF from server for 20 s (dead connection)", "dead");
     }
     return;
   }
@@ -585,6 +704,7 @@ void logStatus(unsigned long now) {
 void rebootIfStuck(unsigned long now) {
   if (linkState != LINK_OK && now - faultSince >= REBOOT_AFTER_MS) {
     logPrintln("No working link for 10 min, restarting");
+    rememberRestartCause("stuck");
     delay(100);
     ESP.restart();
   }
@@ -606,9 +726,44 @@ void setup() {
   client.onMessage(onMessageCallback);
   client.onEvent(onEventsCallback);
 
+  bootId = ESP.random();
+  String cause = takeRestartCause();
+  logEvent("boot", "reason=" + ESP.getResetReason() + (cause.length() ? ";cause=" + cause : ""));
+
   setupWiFi();
   faultSince = millis();  // count boot as a fault until the link is up
   logPrintln("Setup complete");
+}
+
+// Sends up to EVENTS_PER_MESSAGE queued events as "EVENTS <token> <json>"; the server answers "ACK <seq>".
+// Unacknowledged events go again after EVENT_RESEND_MS or on the next connection.
+void sendEvents(unsigned long now, bool force) {
+  if (!wsConnected || eventCount == 0) {
+    return;
+  }
+  if (!force && eventsInFlightUpTo != 0 && now - lastEventSendAt < EVENT_RESEND_MS) {
+    return;
+  }
+  uint8_t count = eventCount < EVENTS_PER_MESSAGE ? eventCount : EVENTS_PER_MESSAGE;
+  String json = "{\"boot\":" + String(bootId) + ",\"up\":" + String(now / 1000) + ",\"dropped\":" +
+                String(droppedEvents) + ",\"events\":[";
+  for (uint8_t i = 0; i < count; i++) {
+    const BeaconEvent& event = eventQueue[(eventHead + i) % EVENT_QUEUE_SIZE];
+    time_t epoch = event.epoch;
+    if (epoch == 0 && ntpSynced()) {
+      epoch = time(nullptr) - (time_t)((now - event.atMs) / 1000);  // happened before the clock was set
+    }
+    if (i > 0) {
+      json += ",";
+    }
+    json += "{\"seq\":" + String(event.seq) + ",\"ts\":" + (epoch ? String((uint32_t)epoch) : String("null")) +
+            ",\"up\":" + String(event.atMs / 1000) + ",\"type\":\"" + jsonEscape(event.type) + "\",\"detail\":\"" +
+            jsonEscape(event.detail) + "\"}";
+    eventsInFlightUpTo = event.seq;
+  }
+  json += "]}";
+  client.send("EVENTS " + String(STATUS_TOKEN) + " " + json);
+  lastEventSendAt = now;
 }
 
 // Sends "STATUS {json}" over the websocket; the worker keeps it for the status page
@@ -638,6 +793,7 @@ void loop() {
   updateLamp(now);
   logStatus(now);
   reportStatusPeriodically(now);
+  sendEvents(now, false);
   rebootIfStuck(now);
 
   delay(10);

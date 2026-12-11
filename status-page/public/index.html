@@ -23,6 +23,7 @@
       --off: #4b5563;
       --off-tint: #eceef1;
       --focus: #2563eb;
+      --info: #1d4ed8;
       --radius: 14px;
       --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     }
@@ -42,9 +43,11 @@
         --off: #a1a8b3;
         --off-tint: #1d2129;
         --focus: #60a5fa;
+        --info: #93c5fd;
       }
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -129,6 +132,40 @@
     .bars span:nth-child(3) { height: 75%; } .bars span:nth-child(4) { height: 100%; }
     .bars span.on { background: var(--text); }
 
+    /* Events */
+    .events { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; margin-bottom: 20px; }
+    .events-head { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .events-head h2 { margin: 0; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip { padding: 4px 12px; font-size: .8125rem; }
+    .chip[aria-pressed="true"] { background: var(--text); color: var(--card); border-color: var(--text); }
+    .day { margin: 14px 0 4px; font-size: .8125rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .event-list { list-style: none; margin: 0; padding: 0; }
+    .event {
+      display: grid; grid-template-columns: 74px 12px 1fr; gap: 10px; align-items: baseline;
+      padding: 7px 0; border-top: 1px solid var(--border);
+      animation: slide-in .3s ease both;
+    }
+    .event:first-child { border-top: 0; }
+    .event time { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: .875rem; color: var(--muted); }
+    .event .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--tone, var(--off)); align-self: center; }
+    .event[data-tone="ok"] { --tone: var(--ok); }
+    .event[data-tone="warn"] { --tone: var(--warn); }
+    .event[data-tone="alert"] { --tone: var(--alert); }
+    .event[data-tone="info"] { --tone: var(--info); }
+    .event-label { font-weight: 600; }
+    .event-detail { color: var(--muted); }
+    .event-detail::before { content: " · "; }
+    .events-empty { color: var(--muted); margin: 8px 0 0; }
+    .events-more { margin-top: 12px; }
+    @keyframes slide-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+    @media (max-width: 480px) {
+      .event { grid-template-columns: 78px 10px 1fr; gap: 8px; }
+      .event time { font-size: .8125rem; }
+      .event-detail { display: block; }
+      .event-detail::before { content: none; }
+    }
+
     /* Legend */
     .legend { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; }
     .legend ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
@@ -187,6 +224,21 @@
       <div class="tile"><p class="tile-label">Připojení k serveru</p><p class="tile-value mono" id="t-ws">–</p><p class="tile-note" id="t-ws-note">od posledního startu</p></div>
       <div class="tile"><p class="tile-label">Běží</p><p class="tile-value mono" id="t-uptime">–</p><p class="tile-note" id="t-reset">&nbsp;</p></div>
       <div class="tile"><p class="tile-label">Firmware</p><p class="tile-value small mono" id="t-fw">–</p><p class="tile-note" id="t-heap">&nbsp;</p></div>
+    </section>
+
+    <section class="events" aria-labelledby="events-title">
+      <div class="events-head">
+        <h2 id="events-title">Události</h2>
+        <div class="chips" role="group" aria-label="Filtr událostí">
+          <button type="button" class="chip" data-filter="all" aria-pressed="true">Vše</button>
+          <button type="button" class="chip" data-filter="wifi" aria-pressed="false">Wi-Fi</button>
+          <button type="button" class="chip" data-filter="server" aria-pressed="false">Server</button>
+          <button type="button" class="chip" data-filter="alert" aria-pressed="false">Alert</button>
+          <button type="button" class="chip" data-filter="restart" aria-pressed="false">Restart</button>
+        </div>
+      </div>
+      <div id="event-list"><p class="events-empty">Načítám…</p></div>
+      <button type="button" class="events-more" id="events-more" hidden>Zobrazit starší</button>
     </section>
 
     <section class="legend" aria-labelledby="legend-title">
@@ -312,6 +364,165 @@
       tiles.classList.add("updated");
     }
 
+    // ---------- Events ----------
+    const EVENT_PAGE = 40;
+    let events = [];
+    let eventFilter = "all";
+    let eventsShown = EVENT_PAGE;
+
+    const parseDetail = (detail) => Object.fromEntries(
+      detail.split(";").filter(Boolean).map((pair) => {
+        const i = pair.indexOf("=");
+        return i < 0 ? [pair, ""] : [pair.slice(0, i), pair.slice(i + 1)];
+      }));
+
+    const shortDuration = (seconds) => {
+      const s = Number(seconds);
+      if (!Number.isFinite(s)) return "";
+      if (s < 60) return `${s} s`;
+      if (s < 3600) return `${Math.round(s / 60)} min`;
+      return duration(s);
+    };
+
+    const wifiReasons = [
+      ["BEACON_TIMEOUT", "AP přestal odpovídat (mimo dosah)"],
+      ["NO_AP_FOUND", "AP nenalezen"],
+      ["AUTH_FAIL", "přihlášení odmítnuto (heslo)"],
+      ["HANDSHAKE_TIMEOUT", "vypršel handshake"],
+      ["4WAY_HANDSHAKE_TIMEOUT", "vypršel handshake"],
+      ["AUTH_LEAVE", "AP spojení ukončil"],
+      ["ASSOC_LEAVE", "AP spojení ukončil"],
+      ["AUTH_EXPIRE", "vypršelo spojení s AP"],
+      ["ASSOC_EXPIRE", "vypršelo spojení s AP"],
+      ["ASSOC_FAIL", "AP nepřijal připojení"],
+    ];
+
+    const restartCauses = { ota: "po nahrání firmwaru", stuck: "10 min bez spojení" };
+    const serverDownReasons = {
+      dead: "mrtvé spojení (20 s bez ON/OFF)",
+      lost: "spojení ztraceno",
+      wifi: "kvůli výpadku Wi-Fi",
+    };
+
+    // [category, tone, label, detail text]
+    function describeEvent(event) {
+      const d = parseDetail(event.detail);
+      switch (event.type) {
+        case "wifi_down": {
+          const known = wifiReasons.find(([key]) => (d.reason || "").startsWith(key));
+          return ["wifi", "warn", "Wi-Fi odpojeno", `${known ? known[1] : d.reason || "neznámý důvod"}${d.code ? ` · kód ${d.code}` : ""}`];
+        }
+        case "wifi_up":
+          return ["wifi", "ok", "Wi-Fi připojeno",
+            [d.down ? `po ${shortDuration(d.down)}` : "", d.ap ? `AP ${d.ap}` : "", d.rssi ? `${d.rssi} dBm` : ""].filter(Boolean).join(" · ")];
+        case "server_down":
+          return ["server", "warn", "Server odpojen", serverDownReasons[d.why] || ""];
+        case "server_up":
+          return ["server", "ok", "Server připojen", d.down ? `po ${shortDuration(d.down)}` : ""];
+        case "beacon_on":
+          return ["alert", "alert", "Maják rozsvícen", "aktivní alert v Opsgenie"];
+        case "beacon_off":
+          return ["alert", "off", "Maják zhasnut", "žádný aktivní alert"];
+        case "boot":
+          return ["restart", "info", "Start majáku",
+            [resetReasons[d.reason] || d.reason || "", restartCauses[d.cause] || ""].filter(Boolean).join(" · ")];
+        case "ota_start":
+          return ["restart", "info", "Nahrávání firmwaru", ""];
+        case "ota_error":
+          return ["restart", "alert", "Chyba nahrávání firmwaru", d.code ? `kód ${d.code}` : ""];
+        case "events_dropped":
+          return ["restart", "warn", "Ztracené události", `${d.count || "?"} se nevešlo do fronty v majáku`];
+        default:
+          return ["restart", "off", event.type, event.detail];
+      }
+    }
+
+    const dayFormat = new Intl.DateTimeFormat("cs-CZ", { timeZone: "Europe/Prague", weekday: "long", day: "numeric", month: "numeric" });
+    const timeFormat = new Intl.DateTimeFormat("cs-CZ", { timeZone: "Europe/Prague", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const dayKey = (date) => dayFormat.format(date);
+
+    function dayTitle(date) {
+      const today = dayKey(new Date());
+      const yesterday = dayKey(new Date(Date.now() - 86400000));
+      const key = dayKey(date);
+      return key === today ? "Dnes" : key === yesterday ? "Včera" : key;
+    }
+
+    function renderEvents() {
+      const container = $("event-list");
+      const visible = events
+        .map((event) => ({ event, info: describeEvent(event) }))
+        .filter(({ info }) => eventFilter === "all" || info[0] === eventFilter);
+      container.replaceChildren();
+
+      if (visible.length === 0) {
+        const p = document.createElement("p");
+        p.className = "events-empty";
+        p.textContent = events.length === 0 ? "Zatím žádné události." : "V tomhle filtru zatím nic.";
+        container.append(p);
+        $("events-more").hidden = true;
+        return;
+      }
+
+      let list = null;
+      let currentDay = null;
+      for (const { event, info } of visible.slice(0, eventsShown)) {
+        const date = new Date(event.at * 1000);
+        const title = dayTitle(date);
+        if (title !== currentDay) {
+          currentDay = title;
+          const heading = document.createElement("p");
+          heading.className = "day";
+          heading.textContent = title;
+          list = document.createElement("ul");
+          list.className = "event-list";
+          container.append(heading, list);
+        }
+        const [, tone, label, detail] = info;
+        const item = document.createElement("li");
+        item.className = "event";
+        item.dataset.tone = tone;
+        const time = document.createElement("time");
+        time.dateTime = date.toISOString();
+        time.textContent = `${event.exact ? "" : "≈"}${timeFormat.format(date)}`;
+        if (!event.exact) time.title = "Přibližný čas: maják ještě neměl synchronizované hodiny";
+        const dot = document.createElement("span");
+        dot.className = "dot";
+        dot.setAttribute("aria-hidden", "true");
+        const text = document.createElement("span");
+        const strong = document.createElement("span");
+        strong.className = "event-label";
+        strong.textContent = label;
+        text.append(strong);
+        if (detail) {
+          const small = document.createElement("span");
+          small.className = "event-detail";
+          small.textContent = detail;
+          text.append(small);
+        }
+        item.append(time, dot, text);
+        list.append(item);
+      }
+      $("events-more").hidden = visible.length <= eventsShown;
+    }
+
+    async function loadEvents() {
+      const response = await fetch("/api/events?limit=300", { cache: "no-store" });
+      if (!response.ok) throw new Error(`events HTTP ${response.status}`);
+      events = (await response.json()).events;
+      renderEvents();
+    }
+
+    for (const chip of document.querySelectorAll(".chip")) {
+      chip.addEventListener("click", () => {
+        eventFilter = chip.dataset.filter;
+        eventsShown = EVENT_PAGE;
+        for (const other of document.querySelectorAll(".chip")) other.setAttribute("aria-pressed", String(other === chip));
+        renderEvents();
+      });
+    }
+    $("events-more").addEventListener("click", () => { eventsShown += EVENT_PAGE; renderEvents(); });
+
     function renderError() {
       const hero = $("hero");
       hero.dataset.tone = "warn";
@@ -329,6 +540,10 @@
         const response = await fetch("/api/status", { cache: "no-store" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         render(await response.json());
+        await loadEvents().catch((error) => {
+          console.error(error);
+          if (events.length === 0) $("event-list").replaceChildren(Object.assign(document.createElement("p"), { className: "events-empty", textContent: "Události se nepodařilo načíst." }));
+        });
         lastUpdated = new Date();
       } catch (error) {
         console.error(error);
