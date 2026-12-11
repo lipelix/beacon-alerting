@@ -14,6 +14,11 @@
 #error "Missing OTA_PASSWORD in secrets.h (see secrets.example.h)"
 #endif
 
+// Git commit the firmware was built from; wi-fi/ota-upload.sh passes it, other builds show "unknown"
+#ifndef FIRMWARE_COMMIT
+#define FIRMWARE_COMMIT "unknown"
+#endif
+
 #ifndef STATUS_TOKEN
 #error "Missing STATUS_TOKEN in secrets.h (see secrets.example.h)"
 #endif
@@ -511,6 +516,7 @@ String buildStatusJson(bool includeIp) {
   json += ",\"freeHeap\":" + String(ESP.getFreeHeap());
   json += ",\"resetReason\":\"" + ESP.getResetReason() + "\"";
   json += ",\"firmwareBuild\":\"" + String(FIRMWARE_BUILD) + "\"";
+  json += ",\"firmwareCommit\":\"" + String(FIRMWARE_COMMIT) + "\"";
   json += "}";
   return json;
 }
@@ -717,6 +723,8 @@ void setup() {
   logPrintln("========== BOOT ==========");
   logPrint("Beacon Alert System starting, reset reason: ");
   Serial.println(ESP.getResetReason());
+  logPrint("Firmware commit ");
+  Serial.println(FIRMWARE_COMMIT);
 
   pinMode(LED_BUILTIN, OUTPUT);
   pinMode(BEACON_PIN, OUTPUT);
@@ -728,7 +736,7 @@ void setup() {
 
   bootId = ESP.random();
   String cause = takeRestartCause();
-  logEvent("boot", "reason=" + ESP.getResetReason() + (cause.length() ? ";cause=" + cause : ""));
+  logEvent("boot", "reason=" + ESP.getResetReason() + (cause.length() ? ";cause=" + cause : "") + ";fw=" + FIRMWARE_COMMIT);
 
   setupWiFi();
   faultSince = millis();  // count boot as a fault until the link is up
