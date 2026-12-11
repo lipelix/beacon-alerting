@@ -7,6 +7,11 @@ resource "cloudflare_d1_database" "events" {
   account_id = var.cloudflare_account_id
   name       = "beacon-events"
 
+  # What the API reports for a new database; set so plans stay clean
+  read_replication = {
+    mode = "disabled"
+  }
+
   lifecycle {
     prevent_destroy = true
   }
