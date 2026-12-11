@@ -88,6 +88,10 @@ case "$MODE" in
 esac
 tofu apply -input=false "$PLAN"
 
+# Event log schema (idempotent: CREATE ... IF NOT EXISTS)
+CLOUDFLARE_API_TOKEN="$TF_VAR_cloudflare_api_token" CLOUDFLARE_ACCOUNT_ID="$TF_VAR_cloudflare_account_id" \
+  npx -y wrangler@4 d1 execute beacon-events --remote --yes --file events-schema.sql
+
 # Upload the status page only now, and only when Access protects its domain: never publish it open.
 if ! tofu state show cloudflare_zero_trust_access_application.status >/dev/null 2>&1; then
   echo "Access application missing in the state: the status page is not deployed." >&2

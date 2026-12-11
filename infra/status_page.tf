@@ -2,6 +2,16 @@
 # The content (../status-page) is uploaded by infra/apply.sh with wrangler after the apply, so the page never
 # goes live before Access protects it.
 
+# Event log of the beacon: the worker writes, the status page reads. Schema: events-schema.sql (applied by apply.sh).
+resource "cloudflare_d1_database" "events" {
+  account_id = var.cloudflare_account_id
+  name       = "beacon-events"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
 resource "cloudflare_pages_project" "status" {
   account_id        = var.cloudflare_account_id
   name              = "beacon-status"
@@ -17,6 +27,11 @@ resource "cloudflare_pages_project" "status" {
           namespace_id = var.beacon_alerts_kv_namespace_id
         }
       }
+      d1_databases = {
+        EVENTS_DB = {
+          id = cloudflare_d1_database.events.id
+        }
+      }
     }
     preview = {
       compatibility_date = "2024-09-23"
@@ -24,6 +39,11 @@ resource "cloudflare_pages_project" "status" {
       kv_namespaces = {
         BEACON_ALERTS_KV = {
           namespace_id = var.beacon_alerts_kv_namespace_id
+        }
+      }
+      d1_databases = {
+        EVENTS_DB = {
+          id = cloudflare_d1_database.events.id
         }
       }
     }

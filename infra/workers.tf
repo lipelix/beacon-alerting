@@ -23,6 +23,11 @@ resource "cloudflare_workers_script" "beacon_alerts" {
       namespace_id = var.beacon_alerts_kv_namespace_id
     },
     {
+      name = "EVENTS_DB"
+      type = "d1"
+      id   = cloudflare_d1_database.events.id
+    },
+    {
       # Status reports from the beacon must carry it (STATUS_TOKEN in the firmware's secrets.h)
       name = "BEACON_STATUS_TOKEN"
       type = "secret_text"
