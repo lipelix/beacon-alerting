@@ -162,7 +162,10 @@ String jsonEscape(const char* text) {
   return out;
 }
 
-// Restart cause kept in RTC memory, which survives ESP.restart() but not a power loss
+// Restart cause kept in RTC memory, which survives ESP.restart() but not a power loss.
+// The first 128 bytes of user RTC memory hold the bootloader's OTA command (eboot): writing there after
+// Update.end() cancels the copy of the new image, so the cause lives at block 64 (byte 256).
+const uint32_t RTC_CAUSE_OFFSET = 64;
 const uint32_t RTC_CAUSE_MAGIC = 0xBEAC0001;
 struct RtcCause {
   uint32_t magic;
@@ -174,18 +177,18 @@ void rememberRestartCause(const char* cause) {
   data.magic = RTC_CAUSE_MAGIC;
   strncpy(data.cause, cause, sizeof(data.cause) - 1);
   data.cause[sizeof(data.cause) - 1] = '\0';
-  ESP.rtcUserMemoryWrite(0, (uint32_t*)&data, sizeof(data));
+  ESP.rtcUserMemoryWrite(RTC_CAUSE_OFFSET, (uint32_t*)&data, sizeof(data));
 }
 
 String takeRestartCause() {
   RtcCause data;
   String cause;
-  if (ESP.rtcUserMemoryRead(0, (uint32_t*)&data, sizeof(data)) && data.magic == RTC_CAUSE_MAGIC) {
+  if (ESP.rtcUserMemoryRead(RTC_CAUSE_OFFSET, (uint32_t*)&data, sizeof(data)) && data.magic == RTC_CAUSE_MAGIC) {
     data.cause[sizeof(data.cause) - 1] = '\0';
     cause = data.cause;
   }
   data.magic = 0;
-  ESP.rtcUserMemoryWrite(0, (uint32_t*)&data, sizeof(data));
+  ESP.rtcUserMemoryWrite(RTC_CAUSE_OFFSET, (uint32_t*)&data, sizeof(data));
   return cause;
 }
 
