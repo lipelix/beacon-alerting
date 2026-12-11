@@ -113,6 +113,18 @@ The first flash with OTA support needs the USB cable. After that, from a compute
 
 The script builds the sketch with `arduino-cli` and sends it with `espota.py` from the ESP8266 core. The beacon needs Wi-Fi for this: a build that cannot join the network can only be replaced over USB.
 
+## Worker deploy
+
+The WebSocket worker `beacon-alerts` is deployed with OpenTofu from `infra/`:
+
+```bash
+security add-generic-password -U -s beacon-alerting-infra -a cloudflare_api_token -w  # once: Cloudflare token, Workers Scripts Edit
+./infra/apply.sh --plan   # show the plan
+./infra/apply.sh          # plan, confirm, apply
+```
+
+The script looks up the account and KV namespace ids with the token, so no id is stored in the repository. State is local (`infra/terraform.tfstate`, gitignored); the import block rebuilds it from Cloudflare. The Opsgenie consumer `beacon-alerts-opsgenie-consumer` is not managed there yet.
+
 ## Fault signals on the beacon
 
 When the beacon cannot receive alerts for more than 30 s and no alert keeps it on, it flashes briefly every 30 s:
