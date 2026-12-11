@@ -25,3 +25,9 @@ variable "state_passphrase" {
   type      = string
   sensitive = true
 }
+
+# Shared secret of the beacon's status reports; the same value is STATUS_TOKEN in wi-fi/wifi/secrets.h.
+variable "beacon_status_token" {
+  type      = string
+  sensitive = true
+}

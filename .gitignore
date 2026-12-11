@@ -5,3 +5,4 @@ infra/.terraform/
 infra/*.tfstate*
 infra/*.tfvars
 infra/local.env
+.wrangler/

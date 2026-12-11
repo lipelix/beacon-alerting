@@ -14,6 +14,10 @@
 #error "Missing OTA_PASSWORD in secrets.h (see secrets.example.h)"
 #endif
 
+#ifndef STATUS_TOKEN
+#error "Missing STATUS_TOKEN in secrets.h (see secrets.example.h)"
+#endif
+
 using namespace websockets;
 
 #define SERIAL_DEBUG_BAUD 9600
@@ -40,6 +44,7 @@ const unsigned long WIFI_RESCAN_MS = 60000;
 // Last resort: restart the board after this long without a working link
 const unsigned long REBOOT_AFTER_MS = 10UL * 60UL * 1000UL;
 const unsigned long STATUS_LOG_MS = 60000;
+const unsigned long STATUS_REPORT_MS = 60000;  // report to the server for the status page
 
 // Fault signal on the beacon itself (only while no alert keeps it on)
 // No Wi-Fi: 2 short flashes. Wi-Fi OK but no data from server: 1 short flash.
@@ -73,6 +78,7 @@ unsigned long lastWifiRescanAt = 0;
 LinkState linkState = LINK_NO_WIFI;
 unsigned long faultSince = 0;
 unsigned long lastStatusLogAt = 0;
+unsigned long lastStatusReportAt = 0;
 bool timeConfigured = false;
 bool networkServicesStarted = false;
 unsigned long wifiDisconnectCount = 0;
@@ -372,8 +378,9 @@ void setupOTA() {
 
 // ---------- Status page ----------
 
-// GET http://beacon-alerting.local/status: read-only JSON for checks without a USB cable
-void handleStatus() {
+// Status JSON for the local /status page and the report to the server.
+// The local page adds the LAN IP; the report leaves it out.
+String buildStatusJson(bool includeIp) {
   unsigned long now = millis();
   String json = "{";
   json += "\"link\":\"" + String(linkStateName(linkState)) + "\"";
@@ -385,13 +392,20 @@ void handleStatus() {
   json += ",\"wifiDisconnects\":" + String(wifiDisconnectCount);
   json += ",\"rssi\":" + String(WiFi.RSSI());
   json += ",\"bssid\":\"" + WiFi.BSSIDstr() + "\"";
-  json += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  if (includeIp) {
+    json += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  }
   json += ",\"uptimeS\":" + String(now / 1000);
   json += ",\"freeHeap\":" + String(ESP.getFreeHeap());
   json += ",\"resetReason\":\"" + ESP.getResetReason() + "\"";
   json += ",\"firmwareBuild\":\"" + String(FIRMWARE_BUILD) + "\"";
   json += "}";
-  statusServer.send(200, "application/json", json);
+  return json;
+}
+
+// GET http://beacon-alerting.local/status: read-only JSON for checks without a USB cable
+void handleStatus() {
+  statusServer.send(200, "application/json", buildStatusJson(true));
 }
 
 void setupStatusServer() {
@@ -463,6 +477,7 @@ void connectWebsocket() {
     client.send("Hello Server");
     wsConnected = true;
     wsConnectedAt = millis();  // start the silence timer now
+    reportStatus();
     wsRetryDelayMs = WS_RETRY_MIN_MS;
   } else {
     logPrint("Websocket connection failed, next try in ");
@@ -594,6 +609,18 @@ void setup() {
   logPrintln("Setup complete");
 }
 
+// Sends "STATUS {json}" over the websocket; the worker keeps it for the status page
+void reportStatus() {
+  lastStatusReportAt = millis();
+  client.send("STATUS " + String(STATUS_TOKEN) + " " + buildStatusJson(false));
+}
+
+void reportStatusPeriodically(unsigned long now) {
+  if (wsConnected && now - lastStatusReportAt >= STATUS_REPORT_MS) {
+    reportStatus();
+  }
+}
+
 void loop() {
   unsigned long now = millis();
 
@@ -608,6 +635,7 @@ void loop() {
   updateLinkState(now);
   updateLamp(now);
   logStatus(now);
+  reportStatusPeriodically(now);
   rebootIfStuck(now);
 
   delay(10);
