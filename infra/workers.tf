@@ -22,5 +22,11 @@ resource "cloudflare_workers_script" "beacon_alerts" {
       type         = "kv_namespace"
       namespace_id = var.beacon_alerts_kv_namespace_id
     },
+    {
+      # Status reports from the beacon must carry it (STATUS_TOKEN in the firmware's secrets.h)
+      name = "BEACON_STATUS_TOKEN"
+      type = "secret_text"
+      text = var.beacon_status_token
+    },
   ]
 }

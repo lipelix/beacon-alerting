@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Maják · stav</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M10 26h12l-2-14h-8z' fill='%23dc2626'/%3E%3Crect x='8' y='26' width='16' height='3' rx='1' fill='%23374151'/%3E%3Ccircle cx='16' cy='9' r='4' fill='%23f59e0b'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f5f7;
+      --card: #ffffff;
+      --border: #e3e6eb;
+      --text: #111827;
+      --muted: #4b5563;
+      --ok: #15803d;
+      --ok-tint: #e8f6ec;
+      --warn: #a16207;
+      --warn-tint: #fdf5e1;
+      --alert: #b91c1c;
+      --alert-tint: #fdecec;
+      --off: #4b5563;
+      --off-tint: #eceef1;
+      --focus: #2563eb;
+      --radius: 14px;
+      --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1115;
+        --card: #171a21;
+        --border: #262b35;
+        --text: #e8eaee;
+        --muted: #a1a8b3;
+        --ok: #4ade80;
+        --ok-tint: #12261a;
+        --warn: #fbbf24;
+        --warn-tint: #2b2310;
+        --alert: #f87171;
+        --alert-tint: #2e1515;
+        --off: #a1a8b3;
+        --off-tint: #1d2129;
+        --focus: #60a5fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    main { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+    h1 { font-size: 1.25rem; margin: 0; letter-spacing: -0.01em; }
+    h2 { font-size: 1rem; margin: 0 0 12px; }
+    .muted { color: var(--muted); }
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+    /* Hero: overall state */
+    .hero {
+      --tone: var(--off);
+      --tint: var(--off-tint);
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 20px;
+      align-items: center;
+      padding: 24px;
+      border-radius: var(--radius);
+      background: var(--tint);
+      border: 1px solid color-mix(in srgb, var(--tone) 35%, transparent);
+      transition: background-color .4s ease, border-color .4s ease;
+    }
+    .hero[data-tone="ok"] { --tone: var(--ok); --tint: var(--ok-tint); }
+    .hero[data-tone="warn"] { --tone: var(--warn); --tint: var(--warn-tint); }
+    .hero[data-tone="alert"] { --tone: var(--alert); --tint: var(--alert-tint); }
+    .hero-title { font-size: clamp(1.5rem, 4vw, 2rem); font-weight: 700; margin: 0; color: var(--tone); line-height: 1.2; }
+    .hero-detail { margin: 6px 0 0; color: var(--text); }
+
+    /* The beacon icon: lamp lights up and sweeps while an alert is active */
+    .beacon { position: relative; width: 64px; height: 72px; }
+    .beacon .dome {
+      position: absolute; left: 12px; top: 6px; width: 40px; height: 44px;
+      border-radius: 20px 20px 6px 6px;
+      background: color-mix(in srgb, var(--tone) 22%, var(--card));
+      border: 2px solid var(--tone);
+      overflow: hidden;
+      transition: background-color .4s ease;
+    }
+    .beacon .base { position: absolute; left: 6px; bottom: 6px; width: 52px; height: 14px; border-radius: 4px; background: var(--muted); }
+    .beacon .sweep {
+      position: absolute; inset: -20px; opacity: 0;
+      background: conic-gradient(from 0deg, transparent 0 70%, color-mix(in srgb, var(--tone) 85%, #fff) 85%, transparent 100%);
+    }
+    .hero[data-lit="true"] .beacon .dome { background: color-mix(in srgb, var(--tone) 55%, var(--card)); }
+    .hero[data-lit="true"] .beacon .sweep { opacity: 1; animation: sweep 1.6s linear infinite; }
+    .beacon .pulse {
+      position: absolute; left: 50%; top: 28px; width: 12px; height: 12px; margin-left: -6px;
+      border-radius: 50%; background: var(--tone);
+    }
+    .hero[data-live="true"] .beacon .pulse::after {
+      content: ""; position: absolute; inset: 0; border-radius: 50%;
+      border: 2px solid var(--tone); animation: pulse 2s ease-out infinite;
+    }
+    @keyframes sweep { to { transform: rotate(360deg); } }
+    @keyframes pulse { from { transform: scale(1); opacity: .9; } to { transform: scale(3.2); opacity: 0; } }
+
+    /* Tiles */
+    .stale-note { margin: 20px 0 -8px; font-size: .875rem; color: var(--muted); }
+    .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 20px 0 28px; }
+    @media (min-width: 720px) { .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    .tile {
+      background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px; min-height: 108px;
+      transition: transform .2s ease, box-shadow .2s ease;
+    }
+    .tile:hover { transform: translateY(-1px); box-shadow: 0 4px 14px rgb(0 0 0 / .06); }
+    .tile-label { font-size: .8125rem; color: var(--muted); margin: 0 0 6px; }
+    .tile-value { font-size: clamp(1.25rem, 4.5vw, 1.5rem); font-weight: 650; margin: 0; line-height: 1.25; overflow-wrap: anywhere; }
+    .tile-value.small { font-size: 1.0625rem; }
+    .tile-note { font-size: .8125rem; color: var(--muted); margin: 6px 0 0; }
+    .updated .tile-value { animation: fresh .6s ease; }
+    @keyframes fresh { from { opacity: .35; } to { opacity: 1; } }
+
+    .bars { display: inline-flex; align-items: flex-end; gap: 3px; height: 18px; margin-left: 8px; vertical-align: -2px; }
+    .bars span { width: 5px; border-radius: 2px; background: var(--border); }
+    .bars span:nth-child(1) { height: 25%; } .bars span:nth-child(2) { height: 50%; }
+    .bars span:nth-child(3) { height: 75%; } .bars span:nth-child(4) { height: 100%; }
+    .bars span.on { background: var(--text); }
+
+    /* Legend */
+    .legend { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 20px; }
+    .legend ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+    .legend li { display: grid; grid-template-columns: 92px 1fr; gap: 12px; align-items: center; }
+    .flash { display: inline-flex; gap: 4px; }
+    .flash i { display: block; height: 10px; border-radius: 3px; background: var(--alert); }
+    .flash .long { width: 26px; } .flash .short { width: 13px; } .flash .steady { width: 64px; }
+
+    footer { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-top: 24px; font-size: .875rem; }
+    button {
+      font: inherit; font-size: .875rem; color: var(--text); background: var(--card);
+      border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px; cursor: pointer;
+      display: inline-flex; gap: 8px; align-items: center;
+      transition: border-color .2s ease;
+    }
+    button:hover { border-color: var(--muted); }
+    button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    button svg { width: 14px; height: 14px; }
+    button.loading svg { animation: spin .8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    @media (max-width: 480px) {
+      .hero { gap: 14px; padding: 18px; }
+      .beacon { transform: scale(.8); transform-origin: left center; margin-right: -12px; }
+      .legend li { grid-template-columns: 1fr; gap: 4px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Maják</h1>
+      <span class="muted">stav alertovacího majáku</span>
+    </header>
+
+    <section class="hero" id="hero" data-tone="off" aria-live="polite">
+      <div class="beacon" aria-hidden="true">
+        <div class="dome"><div class="sweep"></div></div>
+        <div class="pulse"></div>
+        <div class="base"></div>
+      </div>
+      <div>
+        <p class="hero-title" id="hero-title">Načítám…</p>
+        <p class="hero-detail" id="hero-detail">&nbsp;</p>
+      </div>
+    </section>
+
+    <p class="stale-note" id="stale-note" hidden></p>
+    <section class="tiles" id="tiles" aria-label="Podrobnosti">
+      <div class="tile"><p class="tile-label">Aktivní alerty</p><p class="tile-value mono" id="t-alerts">–</p><p class="tile-note" id="t-alerts-note">z Opsgenie</p></div>
+      <div class="tile"><p class="tile-label">Signál Wi-Fi</p><p class="tile-value mono"><span id="t-rssi">–</span><span class="bars" id="t-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></span></p><p class="tile-note" id="t-rssi-note">&nbsp;</p></div>
+      <div class="tile"><p class="tile-label">Výpadky Wi-Fi</p><p class="tile-value mono" id="t-wifi">–</p><p class="tile-note">od posledního startu</p></div>
+      <div class="tile"><p class="tile-label">Připojení k serveru</p><p class="tile-value mono" id="t-ws">–</p><p class="tile-note" id="t-ws-note">od posledního startu</p></div>
+      <div class="tile"><p class="tile-label">Běží</p><p class="tile-value mono" id="t-uptime">–</p><p class="tile-note" id="t-reset">&nbsp;</p></div>
+      <div class="tile"><p class="tile-label">Firmware</p><p class="tile-value small mono" id="t-fw">–</p><p class="tile-note" id="t-heap">&nbsp;</p></div>
+    </section>
+
+    <section class="legend" aria-labelledby="legend-title">
+      <h2 id="legend-title">Co znamená maják</h2>
+      <ul>
+        <li><span class="flash" aria-hidden="true"><i class="steady"></i></span><span>Svítí trvale: v Opsgenie je aktivní alert.</span></li>
+        <li><span class="flash" aria-hidden="true"><i class="long"></i><i class="long"></i></span><span>2× dlouze (1 s) každých 30 s: maják nemá Wi-Fi.</span></li>
+        <li><span class="flash" aria-hidden="true"><i class="short"></i></span><span>1× krátce každých 30 s: Wi-Fi funguje, ale ze serveru nepřichází stav.</span></li>
+      </ul>
+    </section>
+
+    <footer>
+      <span class="muted" id="updated">&nbsp;</span>
+      <button type="button" id="refresh">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>
+        Obnovit
+      </button>
+    </footer>
+  </main>
+
+  <script>
+    const REFRESH_S = 30;
+    const $ = (id) => document.getElementById(id);
+    let nextRefreshAt = 0;
+    let lastUpdated = null;
+    let loading = false;
+
+    const ago = (seconds) => {
+      if (seconds < 60) return `před ${seconds} s`;
+      const minutes = Math.round(seconds / 60);
+      if (minutes < 60) return `před ${minutes} min`;
+      const hours = Math.floor(minutes / 60);
+      return hours < 48 ? `před ${hours} h ${minutes % 60} min` : `před ${Math.floor(hours / 24)} dny`;
+    };
+
+    const duration = (seconds) => {
+      const d = Math.floor(seconds / 86400);
+      const h = Math.floor((seconds % 86400) / 3600);
+      const m = Math.floor((seconds % 3600) / 60);
+      if (d > 0) return `${d} d ${h} h`;
+      if (h > 0) return `${h} h ${m} min`;
+      return `${m} min`;
+    };
+
+    const signal = (rssi) => {
+      if (rssi >= -50) return ["výborný", 4];
+      if (rssi >= -60) return ["dobrý", 3];
+      if (rssi >= -70) return ["slušný", 2];
+      if (rssi >= -80) return ["slabý", 1];
+      return ["velmi slabý", 0];
+    };
+
+    const resetReasons = {
+      "Power On": "zapnutí napájení",
+      "External System": "reset tlačítkem nebo přes USB",
+      "Software/System restart": "restart (nahrání firmwaru nebo ztráta spojení)",
+      "Exception": "pád firmwaru",
+      "Hardware Watchdog": "hardwarový watchdog",
+      "Software Watchdog": "softwarový watchdog",
+      "Deep-Sleep Wake": "probuzení",
+    };
+
+    const setText = (id, text) => { $(id).textContent = text; };
+
+    function render(data) {
+      const hero = $("hero");
+      const b = data.beacon;
+      const alerts = data.alerts.active;
+      let tone, title, detail;
+
+      if (!b) {
+        tone = "off"; title = "Žádné hlášení";
+        detail = "Maják se zatím neozval. Nový firmware posílá stav jednou za minutu.";
+      } else if (!data.online) {
+        tone = "off"; title = "Maják je offline";
+        detail = `Poslední hlášení ${ago(data.reportAgeS)}. Zkontroluj napájení a Wi-Fi.`;
+      } else if (alerts > 0) {
+        tone = "alert"; title = b.beacon === "ON" ? "Alert · maják svítí" : "Alert · maják zatím nesvítí";
+        detail = `Aktivní alerty v Opsgenie: ${alerts}. Poslední hlášení ${ago(data.reportAgeS)}.`;
+      } else if (b.link !== "OK") {
+        tone = "warn"; title = "Spojení kolísá";
+        detail = `Maják hlásil stav „${b.link}“. Poslední hlášení ${ago(data.reportAgeS)}.`;
+      } else {
+        tone = "ok"; title = "V pořádku";
+        detail = `Maják je připojený a čeká na alerty. Poslední hlášení ${ago(data.reportAgeS)}.`;
+      }
+
+      hero.dataset.tone = tone;
+      hero.dataset.live = String(Boolean(b) && data.online);
+      hero.dataset.lit = String(Boolean(b) && data.online && b.beacon === "ON");
+      setText("hero-title", title);
+      setText("hero-detail", detail);
+
+      setText("t-alerts", String(alerts));
+      setText("t-alerts-note", alerts > 0 ? "z Opsgenie, maják má svítit" : "z Opsgenie");
+
+      const bars = $("t-bars").children;
+      if (b && typeof b.rssi === "number") {
+        const [label, level] = signal(b.rssi);
+        setText("t-rssi", `${b.rssi} dBm`);
+        setText("t-rssi-note", `${label}${b.bssid ? ` · AP ${b.bssid.slice(-5)}` : ""}`);
+        for (let i = 0; i < bars.length; i++) bars[i].classList.toggle("on", i < level);
+      } else {
+        setText("t-rssi", "–"); setText("t-rssi-note", " ");
+        for (const bar of bars) bar.classList.remove("on");
+      }
+
+      setText("t-wifi", b ? String(b.wifiDisconnects) : "–");
+      setText("t-ws", b ? String(b.websocketConnects) : "–");
+      setText("t-ws-note", b && b.websocketConnects > 1 ? "od posledního startu (1 = stabilní)" : "od posledního startu");
+      setText("t-uptime", b && data.online ? duration(b.uptimeS + data.reportAgeS) : "–");
+      setText("t-reset", b ? `start: ${resetReasons[b.resetReason] || b.resetReason}` : " ");
+      setText("t-fw", b ? b.firmwareBuild : "–");
+      setText("t-heap", b ? `volná paměť ${Math.round(b.freeHeap / 1024)} kB` : " ");
+
+      const staleNote = $("stale-note");
+      staleNote.hidden = !(b && !data.online);
+      if (!staleNote.hidden) setText("stale-note", `Hodnoty z posledního hlášení (${ago(data.reportAgeS)}).`);
+
+      const tiles = $("tiles");
+      tiles.classList.remove("updated");
+      void tiles.offsetWidth;
+      tiles.classList.add("updated");
+    }
+
+    function renderError() {
+      const hero = $("hero");
+      hero.dataset.tone = "warn";
+      hero.dataset.live = "false";
+      hero.dataset.lit = "false";
+      setText("hero-title", "Stav se nepodařilo načíst");
+      setText("hero-detail", "Zkusím to znovu při další obnově.");
+    }
+
+    async function refresh() {
+      if (loading) return;
+      loading = true;
+      $("refresh").classList.add("loading");
+      try {
+        const response = await fetch("/api/status", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        render(await response.json());
+        lastUpdated = new Date();
+      } catch (error) {
+        console.error(error);
+        renderError();
+      } finally {
+        loading = false;
+        $("refresh").classList.remove("loading");
+        nextRefreshAt = Date.now() + REFRESH_S * 1000;
+        tick();
+      }
+    }
+
+    function tick() {
+      const left = Math.max(0, Math.round((nextRefreshAt - Date.now()) / 1000));
+      const stamp = lastUpdated ? `Aktualizováno ${lastUpdated.toLocaleTimeString("cs-CZ")}` : "Zatím neaktualizováno";
+      setText("updated", `${stamp} · další obnova za ${left} s`);
+      if (left === 0 && !loading && !document.hidden) refresh();
+    }
+
+    $("refresh").addEventListener("click", refresh);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+    setInterval(tick, 1000);
+    refresh();
+  </script>
+</body>
+</html>

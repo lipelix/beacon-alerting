@@ -35,13 +35,15 @@ fi
 # shellcheck source=/dev/null
 . ./local.env
 
-for name in TF_VAR_cloudflare_api_token AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TF_VAR_state_bucket TF_VAR_state_passphrase; do
+for name in TF_VAR_cloudflare_api_token AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TF_VAR_state_bucket TF_VAR_state_passphrase \
+  TF_VAR_beacon_status_token; do
   if [ -z "${!name:-}" ]; then
     echo "Missing required value in infra/local.env: $name" >&2
     exit 1
   fi
 done
-export TF_VAR_cloudflare_api_token AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TF_VAR_state_bucket TF_VAR_state_passphrase
+export TF_VAR_cloudflare_api_token AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY TF_VAR_state_bucket TF_VAR_state_passphrase \
+  TF_VAR_beacon_status_token
 
 # cf <path>: GET from the Cloudflare API, prints the JSON result or fails with the API errors
 cf() {
