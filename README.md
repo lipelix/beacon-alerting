@@ -124,6 +124,8 @@ When the beacon cannot receive alerts for more than 30 s and no alert keeps it o
 
 The server sends ON/OFF every 5 s, so a connection that stays silent for 20 s is closed and opened again, even if the socket still looks open. After 10 min without a working link the board restarts.
 
+Status without a cable: `curl -4 http://beacon-alerting.local/status` (or the IP) returns JSON with link state, last ON/OFF age, Wi-Fi disconnect and websocket connect counters, RSSI, uptime and firmware build time. Without `-4` curl waits ~5 s for an IPv6 address the board does not have.
+
 The serial log (9600 baud) prints the Wi-Fi disconnect reason, link state changes and a status line with RSSI every minute.
 
 # Progress
@@ -208,7 +210,7 @@ Work on Chapter I.
 - Create integration between micro-controller and cloudflare worker
   - Deploy both workers
     - `beacon-alerts.lipelix.workers.dev` - server which sends status of beacon to micro-controller
-    - `beacon-alerts-client.lipelix.workers.dev` - client which receives alerts from ospgenie and change state in KV store
+    - `beacon-alerts-opsgenie-consumer.lipelix.workers.dev` - client which receives alerts from ospgenie and change state in KV store
 
 ![Final PoC with components all together](assets/IMG_5723.jpg)
 ![Chapter I. PoC - Architecture](assets/poc.svg)

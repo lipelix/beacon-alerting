@@ -1,6 +1,7 @@
 #include <ArduinoWebsockets.h> // https://github.com/gilmaimon/ArduinoWebsockets
 #include <ESP8266WiFi.h>
 #include <ArduinoOTA.h>
+#include <ESP8266WebServer.h>
 #include <time.h>
 
 #if __has_include("secrets.h")
@@ -54,6 +55,8 @@ const unsigned long BLOCKING_GUARD_MS = 4000;
 enum LinkState { LINK_OK, LINK_NO_WIFI, LINK_NO_SERVER };
 
 WebsocketsClient client;
+ESP8266WebServer statusServer(80);
+const char* FIRMWARE_BUILD = __DATE__ " " __TIME__;
 WiFiEventHandler wifiDisconnectedHandler;
 WiFiEventHandler wifiGotIpHandler;
 
@@ -71,7 +74,9 @@ LinkState linkState = LINK_NO_WIFI;
 unsigned long faultSince = 0;
 unsigned long lastStatusLogAt = 0;
 bool timeConfigured = false;
-bool otaStarted = false;
+bool networkServicesStarted = false;
+unsigned long wifiDisconnectCount = 0;
+unsigned long wsConnectCount = 0;
 
 bool ntpSynced() {
   return time(nullptr) > 1000000000;
@@ -305,6 +310,7 @@ void setupWiFi() {
   WiFi.hostname(WIFI_HOSTNAME);
 
   wifiDisconnectedHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected& event) {
+    wifiDisconnectCount++;
     logPrint("WiFi disconnected, reason ");
     Serial.print(event.reason);
     Serial.print(" ");
@@ -357,7 +363,6 @@ void setupOTA() {
   });
 
   ArduinoOTA.begin();
-  otaStarted = true;
   logPrint("OTA ready at ");
   Serial.print(WiFi.localIP());
   Serial.print(" / ");
@@ -365,11 +370,47 @@ void setupOTA() {
   Serial.println(".local");
 }
 
+// ---------- Status page ----------
+
+// GET http://beacon-alerting.local/status: read-only JSON for checks without a USB cable
+void handleStatus() {
+  unsigned long now = millis();
+  String json = "{";
+  json += "\"link\":\"" + String(linkStateName(linkState)) + "\"";
+  json += ",\"beacon\":\"" + String(beaconCommandedOn ? "ON" : "OFF") + "\"";
+  json += ",\"lampOn\":" + String(lampOn ? "true" : "false");
+  json += ",\"websocketConnected\":" + String(wsConnected ? "true" : "false");
+  json += ",\"lastCommandAgeS\":" + (hasCommand ? String((now - lastCommandAt) / 1000) : String("null"));
+  json += ",\"websocketConnects\":" + String(wsConnectCount);
+  json += ",\"wifiDisconnects\":" + String(wifiDisconnectCount);
+  json += ",\"rssi\":" + String(WiFi.RSSI());
+  json += ",\"bssid\":\"" + WiFi.BSSIDstr() + "\"";
+  json += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  json += ",\"uptimeS\":" + String(now / 1000);
+  json += ",\"freeHeap\":" + String(ESP.getFreeHeap());
+  json += ",\"resetReason\":\"" + ESP.getResetReason() + "\"";
+  json += ",\"firmwareBuild\":\"" + String(FIRMWARE_BUILD) + "\"";
+  json += "}";
+  statusServer.send(200, "application/json", json);
+}
+
+void setupStatusServer() {
+  statusServer.on("/", HTTP_GET, handleStatus);
+  statusServer.on("/status", HTTP_GET, handleStatus);
+  statusServer.onNotFound([]() {
+    statusServer.send(404, "text/plain", "Not found");
+  });
+  statusServer.begin();
+  logPrintln("Status page at /status");
+}
+
 void superviseWiFi(unsigned long now) {
   if (WiFi.status() == WL_CONNECTED) {
     wifiDownSince = 0;
-    if (!otaStarted) {
+    if (!networkServicesStarted) {
       setupOTA();
+      setupStatusServer();
+      networkServicesStarted = true;
     }
     if (!timeConfigured) {
       configTime(TZ_INFO, NTP_SERVER);  // syncs in the background
@@ -418,6 +459,7 @@ void connectWebsocket() {
 
   if (client.connect(WEBSOCKETS_SERVER_HOST, WEBSOCKETS_SERVER_PORT, "/")) {
     logPrintln("Websocket connected");
+    wsConnectCount++;
     client.send("Hello Server");
     wsConnected = true;
     wsConnectedAt = millis();  // start the silence timer now
@@ -556,8 +598,9 @@ void loop() {
   unsigned long now = millis();
 
   superviseWiFi(now);
-  if (otaStarted) {
+  if (networkServicesStarted) {
     ArduinoOTA.handle();
+    statusServer.handleClient();
   }
   superviseWebsocket(now);
 
