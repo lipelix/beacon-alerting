@@ -43,13 +43,19 @@ variable "google_client_secret" {
   sensitive = true
 }
 
-# Google accounts allowed to open the status page.
+# Single Google accounts allowed to open the status page (outside the allowed domains).
 variable "status_allowed_emails" {
+  type      = list(string)
+  sensitive = true
+}
+
+# E-mail domains whose Google accounts may open the status page, e.g. ["example.com"].
+variable "status_allowed_email_domains" {
   type      = list(string)
   sensitive = true
 
   validation {
-    condition     = length(var.status_allowed_emails) > 0
-    error_message = "List at least one e-mail address."
+    condition     = alltrue([for domain in var.status_allowed_email_domains : can(regex("^[a-z0-9.-]+\\.[a-z]{2,}$", domain))])
+    error_message = "Domains without @ or wildcards, e.g. example.com."
   }
 }

@@ -71,13 +71,30 @@ resource "cloudflare_zero_trust_access_policy" "status_viewers" {
   name       = "Beacon status viewers"
   decision   = "allow"
 
-  include = [
-    for email_address in var.status_allowed_emails : {
-      email = {
-        email = email_address
+  # Anyone with a Google account in one of the domains, plus single addresses outside them
+  include = concat(
+    [
+      for domain in var.status_allowed_email_domains : {
+        email_domain = {
+          domain = domain
+        }
       }
+    ],
+    [
+      for email_address in var.status_allowed_emails : {
+        email = {
+          email = email_address
+        }
+      }
+    ],
+  )
+
+  lifecycle {
+    precondition {
+      condition     = length(var.status_allowed_email_domains) + length(var.status_allowed_emails) > 0
+      error_message = "Allow at least one e-mail domain or address, or nobody can open the status page."
     }
-  ]
+  }
 }
 
 resource "cloudflare_zero_trust_access_application" "status" {
