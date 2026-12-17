@@ -57,9 +57,19 @@ const unsigned long STATUS_FIRST_REPORT_DELAY_MS = 7000;
 const unsigned long FAULT_GRACE_MS = 30000;          // ignore short drops
 const unsigned long FAULT_SIGNAL_PERIOD_MS = 30000;  // repeat the pattern
 // A flash shorter than about a second is easy to miss on a rotating beacon
+// Time at full power; every flash starts with the soft start below
 const unsigned long BLIP_ON_NO_WIFI_MS = 1000;
 const unsigned long BLIP_ON_NO_SERVER_MS = 500;
 const unsigned long BLIP_OFF_MS = 700;
+
+// Soft start: the beacon and the board share one 12 V supply. Switching the beacon on at once pulls the
+// supply down and resets the ESP (brownout, reported as "Power On"), which turned every alert into a boot loop.
+// The MOSFET gets PWM instead, from 0 to full power over SOFT_START_MS, for alerts and fault flashes alike.
+const unsigned long SOFT_START_MS = 1500;
+const uint32_t LAMP_PWM_FREQ_HZ = 1000;
+const uint32_t LAMP_PWM_RANGE = 1023;
+// A reset before the lamp ran this long at full power is reported as caused by the lamp
+const unsigned long LAMP_STABLE_MS = 2000;
 // Wi-Fi scan and websocket connect block; keep them out of this window around a pattern
 const unsigned long BLOCKING_GUARD_MS = 4000;
 
@@ -72,7 +82,10 @@ WiFiEventHandler wifiDisconnectedHandler;
 WiFiEventHandler wifiGotIpHandler;
 
 bool beaconCommandedOn = false;  // last state the server asked for
-bool lampOn = false;             // what the pin outputs right now
+bool lampOn = false;             // lamp requested on (ramping or full)
+unsigned long lampOnSince = 0;
+uint32_t lampDuty = 0;           // PWM duty written to the pin
+bool lampStartPending = false;   // RTC holds the "lamp" restart cause until the lamp runs stable
 bool wsConnected = false;
 unsigned long wsConnectedAt = 0;
 unsigned long lastCommandAt = 0;  // last ON/OFF from the server
@@ -180,6 +193,12 @@ void rememberRestartCause(const char* cause) {
   ESP.rtcUserMemoryWrite(RTC_CAUSE_OFFSET, (uint32_t*)&data, sizeof(data));
 }
 
+void clearRestartCause() {
+  RtcCause data;
+  memset(&data, 0, sizeof(data));
+  ESP.rtcUserMemoryWrite(RTC_CAUSE_OFFSET, (uint32_t*)&data, sizeof(data));
+}
+
 String takeRestartCause() {
   RtcCause data;
   String cause;
@@ -261,16 +280,54 @@ const char* signalQuality(int rssi) {
 
 // ---------- Beacon output ----------
 
-void setLamp(bool on) {
-  if (on == lampOn) {
+void writeLampDuty(uint32_t duty) {
+  if (duty == lampDuty) {
     return;
   }
-  lampOn = on;
-  digitalWrite(BEACON_PIN, on ? HIGH : LOW);
-  digitalWrite(LED_BUILTIN, on ? LOW : HIGH);  // built-in LED is active LOW
+  lampDuty = duty;
+  analogWrite(BEACON_PIN, duty);  // 0 = constantly low, LAMP_PWM_RANGE = constantly high
+}
+
+// Called every loop: switches the lamp and drives the soft start ramp
+void setLamp(bool on) {
+  unsigned long now = millis();
+
+  if (on != lampOn) {
+    lampOn = on;
+    digitalWrite(LED_BUILTIN, on ? LOW : HIGH);  // built-in LED is active LOW
+    if (on) {
+      lampOnSince = now;
+      // Kept in RTC memory: if the board browns out while the lamp starts, the next start reports it
+      rememberRestartCause("lamp");
+      lampStartPending = true;
+    } else if (lampStartPending) {
+      clearRestartCause();
+      lampStartPending = false;
+    }
 #ifdef LAMP_DEBUG
-  logPrintln(on ? "lamp on" : "lamp off");
+    logPrintln(on ? "lamp on" : "lamp off");
 #endif
+  }
+
+  if (!lampOn) {
+    writeLampDuty(0);
+    return;
+  }
+
+  unsigned long elapsed = now - lampOnSince;
+  uint32_t duty = LAMP_PWM_RANGE;
+  if (elapsed < SOFT_START_MS) {
+    duty = LAMP_PWM_RANGE * elapsed / SOFT_START_MS;
+    if (duty == 0) {
+      duty = 1;
+    }
+  }
+  writeLampDuty(duty);
+
+  if (lampStartPending && elapsed >= SOFT_START_MS + LAMP_STABLE_MS) {
+    clearRestartCause();
+    lampStartPending = false;
+  }
 }
 
 // Before anything that blocks (scan, connect) drop a fault blip, so it cannot stretch
@@ -287,7 +344,7 @@ unsigned long faultBlips() {
 }
 
 unsigned long blipOnMs() {
-  return linkState == LINK_NO_WIFI ? BLIP_ON_NO_WIFI_MS : BLIP_ON_NO_SERVER_MS;
+  return SOFT_START_MS + (linkState == LINK_NO_WIFI ? BLIP_ON_NO_WIFI_MS : BLIP_ON_NO_SERVER_MS);
 }
 
 unsigned long blipSlotMs() {
@@ -730,6 +787,8 @@ void setup() {
   Serial.println(FIRMWARE_COMMIT);
 
   pinMode(LED_BUILTIN, OUTPUT);
+  analogWriteFreq(LAMP_PWM_FREQ_HZ);
+  analogWriteRange(LAMP_PWM_RANGE);
   pinMode(BEACON_PIN, OUTPUT);
   digitalWrite(BEACON_PIN, LOW);
   digitalWrite(LED_BUILTIN, HIGH);

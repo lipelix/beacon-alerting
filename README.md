@@ -143,8 +143,10 @@ When the beacon cannot receive alerts for more than 30 s and no alert keeps it o
 
 | Pattern | Meaning |
 |---|---|
-| 2 flashes of 1 s | No Wi-Fi |
-| 1 short flash (0.5 s) | Wi-Fi works, but no ON/OFF from the server for 20 s (server down or dead connection) |
+| 2 flashes (fade-in + 1 s) | No Wi-Fi |
+| 1 short flash (fade-in + 0.5 s) | Wi-Fi works, but no ON/OFF from the server for 20 s (server down or dead connection) |
+
+Every switch-on, alert or flash, fades in over 1.5 s (PWM on the MOSFET). The beacon and the board share one 12 V supply, and switching the beacon on at once dropped the voltage and reset the board (brownout), so every alert became a boot loop. If the board still resets while the lamp starts, the next start event says so (`cause=lamp`, kept in RTC memory when it survives the dip).
 
 The server sends ON/OFF every 5 s, so a connection that stays silent for 20 s is closed and opened again, even if the socket still looks open. After 10 min without a working link the board restarts.
 
