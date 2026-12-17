@@ -248,8 +248,9 @@
       <h2 id="legend-title">Co znamená maják</h2>
       <ul>
         <li><span class="flash" aria-hidden="true"><i class="steady"></i></span><span>Svítí trvale: v Opsgenie je aktivní alert.</span></li>
-        <li><span class="flash" aria-hidden="true"><i class="long"></i><i class="long"></i></span><span>2× dlouze (1 s) každých 30 s: maják nemá Wi-Fi.</span></li>
+        <li><span class="flash" aria-hidden="true"><i class="long"></i><i class="long"></i></span><span>2× dlouze každých 30 s: maják nemá Wi-Fi.</span></li>
         <li><span class="flash" aria-hidden="true"><i class="short"></i></span><span>1× krátce každých 30 s: Wi-Fi funguje, ale ze serveru nepřichází stav.</span></li>
+        <li><span class="flash" aria-hidden="true"></span><span class="muted">Lampa se vždy rozjíždí postupně (1,5 s), aby pokles napětí nerestartoval maják.</span></li>
       </ul>
     </section>
 
@@ -400,7 +401,11 @@
       ["ASSOC_FAIL", "AP nepřijal připojení"],
     ];
 
-    const restartCauses = { ota: "po nahrání firmwaru", stuck: "10 min bez spojení" };
+    const restartCauses = {
+      ota: "po nahrání firmwaru",
+      stuck: "10 min bez spojení",
+      lamp: "pokles napájení při rozsvícení lampy",
+    };
     const serverDownReasons = {
       dead: "mrtvé spojení (20 s bez ON/OFF)",
       lost: "spojení ztraceno",
